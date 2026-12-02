@@ -246,7 +246,8 @@ interface State {
 let loads = 0
 
 // The store's entry once a load has given it, whole or as far as it has arrived. A later batch of the entry shown keeps
-// the model played, the atoms hovered and picked, and the burial; any other entry starts on its first model with none
+// the model played, the atoms hovered and picked, and the burial; any other entry starts on its first model with none.
+// The entry already shown, as the load's end gives the last batch again, keeps the blobs merged for it since
 function arrivedState(state: State, { entry, merged, bounds, burial }: Loaded): Partial<State> {
   const { models } = entry
   const grown = entry.arrival !== null && state.structure.arrival === entry.arrival
@@ -256,7 +257,7 @@ function arrivedState(state: State, { entry, merged, bounds, burial }: Loaded): 
     structure: entry,
     models,
     model: grown && models.includes(state.model) ? state.model : (models[0] ?? 0),
-    merged,
+    merged: state.structure === entry && state.merged ? state.merged : merged,
     bounds,
     burial: grown ? (state.burial ?? burial) : burial,
     ...(grown ? {} : { hovered: null, picked: null }),

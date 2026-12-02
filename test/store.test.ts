@@ -9,7 +9,12 @@ import {
   type Folder,
   type ViewOptions,
 } from '../src/options.ts'
-import { emptyStructure, StructureBuilder, type AtomRecord, type Structure } from '../src/pdb/structure.ts'
+import { noBounds } from '../src/pdb/bounds.ts'
+import type { LoadReport } from '../src/pdb/entryLoad.ts'
+import type { EntryReply } from '../src/pdb/entryWorker.ts'
+import { setWorkerMaker } from '../src/pdb/fetchEntry.ts'
+import type { MergedLevels } from '../src/pdb/merge.ts'
+import { emptyStructure, StructureBuilder, type AtomRecord, type ShownChoice, type Structure } from '../src/pdb/structure.ts'
 import {
   entryHolds,
   examples,
@@ -298,4 +303,43 @@ void test('what an entry holds keeps its object across its snapshots as it arriv
   const withWaters = entryHolds({ structure: snapshots[3] })
   assert.notEqual(withWaters, first)
   assert.equal(withWaters.waters, true)
+})
+
+void test("a load's end keeps the blobs merged for its entry since its last batch arrived, rather than merging twice", async (t) => {
+  t.mock.method(console, 'info', () => undefined)
+  // A stand-in for the loader's worker, which answers when it's told to
+  const replies: ((reply: EntryReply) => void)[] = []
+  setWorkerMaker((onReply) => {
+    replies.push(onReply)
+    return { ask: () => undefined, end: () => undefined }
+  })
+  const builder = new StructureBuilder()
+  for (let i = 0; i < 4; i++) builder.add({ ...base, residueNumber: i + 1 })
+  const empty = { count: 0, centers: new Float32Array(0), scatters: new Float32Array(0) }
+  const choice: ShownChoice = { hydrogens: true, waters: false, conformations: 'first', model: 1 }
+  const report: LoadReport = { gzipped: true, compressed: 1, inflated: 1, sizing: 'trailer', trailer: '1', downloadMilliseconds: 1, readMilliseconds: 1, milliseconds: 1 }
+  const loading = useStore.getState().load('1ZZZ')
+  // The whole entry in one batch, whose levels the store takes as it arrives
+  replies[0]({
+    kind: 'batch',
+    batch: {
+      structure: builder.takeBatch('a test', true),
+      merged: { choice, reset: true, residues: { ...empty, from: 0 }, chains: empty },
+      bounds: noBounds,
+      expected: 4,
+      progress: { received: 1, total: 1, atoms: 4 },
+      answers: null,
+      report,
+    },
+  })
+  const arrived = useStore.getState()
+  assert.ok(arrived.structure.whole && arrived.merged)
+  // The page merges it again by layers before the load's end is taken, which keeps that merge
+  const layered: MergedLevels = { ...arrived.merged, layers: new Uint8Array(4) }
+  useStore.setState({ merged: layered })
+  await loading
+  assert.equal(useStore.getState().status, 'ready')
+  assert.equal(useStore.getState().structure, arrived.structure)
+  assert.equal(useStore.getState().merged, layered)
+  setWorkerMaker(null)
 })
