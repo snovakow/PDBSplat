@@ -29,3 +29,34 @@ export interface Pacing {
 export function frameDue({ drawn, held, settles }: Pacing, now: number) {
   return held || now < settles || now - drawn >= arrivingFrameMs - leadMs
 }
+
+// R3F's clock, as far as the frames paced here set it
+export interface PacedClock {
+  autoStart: boolean
+  elapsedTime: number
+  stop(): void
+}
+
+// Holds R3F's clock for the frames paced here. R3F times a frame it's given a time for, under a frame loop of never, as
+// that time less its clock's elapsed time, once it has asked the clock for the time since it last ran. A running clock
+// adds that to its elapsed time, from a mark R3F overwrites with the frame's time in seconds where the clock keeps it in
+// milliseconds, and a frame R3F's own loop still draws as the pacing starts leaves the display's milliseconds as the
+// elapsed seconds: either sets a paced frame's delta thousands of seconds below nought, a turn of the view that the
+// controls' damping carries on for seconds. Stopped, and kept from starting itself again, the clock adds nothing
+export function holdClock(clock: PacedClock) {
+  clock.stop()
+  clock.autoStart = false
+}
+
+// Lets R3F's clock start itself again, once its own loop draws the frames
+export function releaseClock(clock: PacedClock) {
+  clock.autoStart = true
+}
+
+// The time a paced frame is given, in seconds since the pacing began and never before the last one's, with the clock
+// set back to the last one's, which a frame R3F's own loop drew in between could have changed, so that the frame's
+// delta is the time since the frame before it
+export function pacedTime(clock: PacedClock, last: number, sinceStart: number) {
+  clock.elapsedTime = last
+  return Math.max(last, sinceStart / 1000)
+}

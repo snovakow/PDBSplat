@@ -2,7 +2,7 @@ import type { OrbitControls } from '@react-three/drei'
 import { advance, useThree } from '@react-three/fiber'
 import { useEffect, type ComponentRef, type RefObject } from 'react'
 import { useStore } from '../store.ts'
-import { frameDue, settleMs, type Pacing } from './pacing.ts'
+import { frameDue, holdClock, pacedTime, releaseClock, settleMs, type Pacing } from './pacing.ts'
 
 interface Props {
   controlsRef: RefObject<ComponentRef<typeof OrbitControls> | null>
@@ -19,9 +19,14 @@ export function Pace({ controlsRef }: Props) {
   useEffect(() => {
     const controls = controlsRef.current
     if (!arriving || !controls) return undefined
-    // R3F's own clock counts from nought again, by the times its frames are given
-    get().setFrameloop('never')
+    // R3F's own loop is owed no frame, which it would time by the display's milliseconds taken for seconds, and its
+    // clock is held for the frames drawn here, each given the time since the pacing began
+    const state = get()
+    state.internal.frames = 0
+    state.setFrameloop('never')
+    holdClock(state.clock)
     const start = performance.now()
+    let last = 0
     const pacing: Pacing = { drawn: -Infinity, held: false, settles: -Infinity }
     const onStart = () => {
       pacing.held = true
@@ -38,13 +43,16 @@ export function Pace({ controlsRef }: Props) {
       loop.frame = requestAnimationFrame(tick)
       if (!frameDue(pacing, now)) return
       pacing.drawn = now
-      advance(Math.max(0, now - start) / 1000, true, get())
+      last = pacedTime(state.clock, last, now - start)
+      advance(last, true, get())
     }
     loop.frame = requestAnimationFrame(tick)
     return () => {
       cancelAnimationFrame(loop.frame)
       controls.removeEventListener('start', onStart)
       controls.removeEventListener('end', onEnd)
+      // R3F's loop starts its clock again as it takes over, so that its first frame takes the time since
+      releaseClock(state.clock)
       get().setFrameloop('always')
     }
   }, [arriving, get, controlsRef])
