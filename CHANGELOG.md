@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.7.0 - 2026-12-02
+
+- Long structures stood upright, so that Spin turns them about their own length
+- Examples from a short stretch of DNA to a ribosome, HIV's capsid and a whole jumbo phage of eleven million atoms
+
 ## 0.6.0 - 2026-12-02
 
 - Detail on auto set chain by chain, each chain growing from one blob into its residues and atoms as it nears, within a frame budget that keeps the largest entries interactive
