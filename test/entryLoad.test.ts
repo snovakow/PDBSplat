@@ -232,13 +232,14 @@ void test('an entry is handed on in batches, each at a residue start, which appe
       builder.append(batch.structure, batch.expected)
       growth.append(batch.merged, 0)
       const snapshot = builder.snapshot()
-      // Every batch's bounds are those of the default atoms so far, the angle within rounding, and the last's the
+      // Every batch's bounds are those of the default atoms so far, the spread within rounding, and the last's the
       // whole's, exactly
       const arrived = measureBounds(snapshot, defaultAtoms(snapshot))
       assert.deepEqual(batch.bounds.center, arrived.center, `${step}`)
       if (batch.report) assert.equal(batch.bounds.radius, arrived.radius, `${step}`)
       else assert.ok(batch.bounds.radius >= arrived.radius && batch.bounds.radius <= arrived.radius * (1 + 1e-8), `${step}`)
-      assert.ok(Math.abs(batch.bounds.broadside - arrived.broadside) < 1e-9, `${step}`)
+      const scale = arrived.spread[0] + arrived.spread[3] + arrived.spread[5]
+      for (const [k, value] of batch.bounds.spread.entries()) assert.ok(Math.abs(value - arrived.spread[k]) <= scale * 1e-9, `${step}`)
     }
     assert.ok(step === 0 ? batches.length === 1 : batches.length > 1, `${step}: ${batches.length} batches`)
     sameTables(builder.snapshot(), whole, `${step}`)
