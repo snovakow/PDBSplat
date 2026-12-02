@@ -188,9 +188,8 @@ export const presets: readonly Preset[] = [
       bloomThreshold: 0.85,
     },
   },
-  // The backbone alone, as small Gaussians that add their light together and glow, coloured along each chain. Detail
-  // stays on the atoms, since under auto a large entry, whose atoms are only a pixel or two across at its framing,
-  // would draw its residues' blobs in their place
+  // The backbone alone, as small Gaussians that add their light together and glow, coloured along each chain. On auto,
+  // a large entry's far chains glow as beads of their residues' backbones, grown into atoms as they near
   {
     name: 'backbone glow',
     options: {
@@ -199,7 +198,6 @@ export const presets: readonly Preset[] = [
       scale: 0.5,
       opacity: 0.5,
       blend: 'glow',
-      detail: 'atoms',
       colorBy: 'rainbow',
       focus: 'backbone',
       fade: 0,
