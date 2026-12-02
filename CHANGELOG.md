@@ -2,6 +2,12 @@
 
 Version Release Notes
 
+## 0.6.0 - 2026-12-02
+
+- Detail on auto set chain by chain, each chain growing from one blob into its residues and atoms as it nears, within a frame budget that keeps the largest entries interactive
+- Frame budget adjustable from the page's address, for a faster or slower GPU
+- Spin keeping its pace while an entry arrives
+
 ## 0.5.0 - 2026-11-27
 
 - Residue and chain blobs keeping faded atoms apart from the rest, each blob drawn as its atoms are
