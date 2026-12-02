@@ -370,20 +370,20 @@ export function remergeChanged(
   // and a chain's in each layer as its first residue there comes. The blobs of the layers before are numbered alike,
   // to find each kept blob where it was
   const residues = new LevelColumns()
+  residues.reserve(Math.ceil(previous.residues.count * 1.05) + 64)
   const chainBlobs = new Int32Array(chainRows * drawnLayers).fill(-1)
   const chainsBefore = new Int32Array(chainRows * drawnLayers).fill(-1)
   const chainSources: { from: MergedLevel; at: number }[] = []
   let residueBefore = 0
   let chainCountBefore = 0
+  // Whether a residue's atoms lie in each layer, as a bit for each, the whole layer's lowest
   const present = (given: Uint8Array | null, start: number, end: number) => {
-    let whole = false
-    let part = false
+    let bits = 0
     for (let i = start; i < end; i++) {
       const layer = layerOf(given, i)
-      whole ||= layer === wholeLayer
-      part ||= layer === partLayer
+      if (layer !== hiddenLayer) bits |= 1 << layer
     }
-    return [whole, part]
+    return bits
   }
   const scatter = new Float64Array(6)
   for (let start = 0; start < count; ) {
@@ -396,9 +396,10 @@ export function remergeChanged(
     const own = fresh.get(chain)
     for (let layer = 0; layer < drawnLayers; layer++) {
       const key = chain * drawnLayers + layer
-      if (had[layer] && chainsBefore[key] < 0) chainsBefore[key] = chainCountBefore++
-      const was = had[layer] ? residueBefore++ : -1
-      if (!has[layer]) continue
+      const hadLayer = (had >> layer) & 1
+      if (hadLayer && chainsBefore[key] < 0) chainsBefore[key] = chainCountBefore++
+      const was = hadLayer ? residueBefore++ : -1
+      if (!((has >> layer) & 1)) continue
       // The residue's blob in this layer, from its chain's fresh merge, or as it was, where its chain's layers stood
       const source = own ? own.levels.residues : previous.residues
       const at = own ? own.residue++ : was
