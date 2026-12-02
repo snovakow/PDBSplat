@@ -79,8 +79,8 @@ export function replaceContent(content: { current: SplatContent | null }, next: 
 
 // How many atoms a step of a build grows its content by at most, about a twentieth of a second's work on a 2014 Mac
 // mini, ending where a residue does, and how many shown atoms a whole entry must have for a new content of it to be
-// built in steps rather than at once: the examples' and any entry's up to a quarter of a million atoms are built at
-// once, as before any frame draws them
+// built in steps rather than at once: any entry's up to a quarter of a million atoms, the examples' up to the ribosome
+// among them, are built at once, as before any frame draws them
 export const buildStep = 1 << 16
 export const steppedAtoms = 1 << 18
 

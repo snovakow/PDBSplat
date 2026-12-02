@@ -16,7 +16,7 @@ import { weightedBlend } from './weighted.ts'
 const renderPriority = 1
 
 // How strongly ambient occlusion darkens what it finds. three's own strength of 1 changes a whole protein by a few
-// per cent, too little to see, so this was chosen by eye on the crambin and antibody examples: contacts between
+// per cent, too little to see, so this was chosen by eye on crambin, 1CRN, and the antibody example: contacts between
 // spheres and the surface's grooves read as shade, while open faces stay bright
 const occlusionStrength = 3
 

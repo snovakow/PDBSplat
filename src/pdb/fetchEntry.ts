@@ -35,8 +35,8 @@ export interface LoadHandlers {
 }
 
 // The bytes the entries kept may hold all told, the one shown among them, though one larger than this alone is kept
-// while it's shown: room for every example and a few large entries, such as a ribosome's or the axoneme 9FQR's, but
-// not for a giant beside them, so that no giant is kept for the page's life
+// while it's shown: room for the examples up to the nucleosome and a few large entries, such as a ribosome's or the
+// axoneme 9FQR's, but not for the jumbo phage's beside them, so that no entry that large is kept for the page's life
 export const cacheBytes = 256 * 2 ** 20
 
 // An entry kept: what a load gave, and the bytes its arrays hold

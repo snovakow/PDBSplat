@@ -8,7 +8,7 @@ import { statusText } from './statusText.ts'
 import { entryHolds, examples, firstEntry, shownAtoms, useStore } from './store.ts'
 import { styles } from './viewer/styles.ts'
 
-// Each example as the panel lists it, such as "1CRN crambin"
+// Each example as the panel lists it, such as "1BNA B-DNA"
 const exampleOptions = Object.fromEntries(examples.map((example) => [`${example.id} ${example.name}`, example.id]))
 
 // The styles by their labels in the panel

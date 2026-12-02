@@ -21,10 +21,10 @@ const inflation = 5
 const progressEvery = 100
 const batchEvery = 300
 
-// How many atoms a batch holds at least: the first, so that an entry of up to as many, every example among them, arrives
-// whole however slowly it downloads, and opens on its own framing, and a larger one is first framed on enough of it;
-// and each after it, so that where the file is read slowly the batches come less often rather than smaller, and what
-// each costs the page and the worker beside its atoms is spent less often
+// How many atoms a batch holds at least: the first, so that an entry of up to as many, the examples up to the
+// nucleosome among them, arrives whole however slowly it downloads, and opens on its own framing, and a larger one is
+// first framed on enough of it; and each after it, so that where the file is read slowly the batches come less often
+// rather than smaller, and what each costs the page and the worker beside its atoms is spent less often
 export const batchAtoms = 1 << 16
 
 // How far the load has come: the compressed bytes received and the total, which is null where the file isn't sent

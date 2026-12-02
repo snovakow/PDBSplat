@@ -40,8 +40,8 @@ import { cueFar, cueNear, cutDepth, depthCue, optionUniforms } from './shading.t
 // the file puts the atoms, and the box is a child of the structure's object with no placement of its own, so the march
 // runs in the box's own space, which is the structure's
 
-// How much of the light a unit of density takes per ångström at Opacity 1, chosen by eye on the crambin and antibody
-// examples: a protein's core reads near opaque at the default Opacity, and its edge as haze
+// How much of the light a unit of density takes per ångström at Opacity 1, chosen by eye on crambin, 1CRN, and the
+// antibody example: a protein's core reads near opaque at the default Opacity, and its edge as haze
 const extinction = 0.2
 // The step along the ray, as a share of the grid's spacing: half a point, so that no feature of the grid is skipped
 const stepShare = 0.5

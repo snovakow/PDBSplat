@@ -21,29 +21,45 @@ import {
 import { hasLigands } from './viewer/focus.ts'
 
 // How many atoms the chains a change of layers touches may hold for their blobs to be merged again on the page itself,
-// rather than by the loader's worker: a few hundredths of a second's work, as every example's chains are, and as a pick
-// under a picked Focus touches on any entry. A new Focus on a giant touches every chain, which the worker merges
+// rather than by the loader's worker: a few hundredths of a second's work, as the chains of every example up to the
+// ribosome are, and as a pick under a picked Focus touches on any entry. A new Focus on a giant touches every chain,
+// which the worker merges
 const quickMergeAtoms = 1 << 18
 
-// Entries the panel offers, smallest first, each of which tests something the others don't
-export const examples = [
-  // 327 atoms, protein only
-  { id: '1CRN', name: 'crambin' },
-  // 566 atoms: two DNA strands, with phosphorus and 80 waters
+// Entries the panel offers, smallest first, each of which tests something the others don't. The last two are giants,
+// streamed as they download
+export const examples: readonly { id: string; name: string }[] = [
+  // 566 atoms: a dozen base pairs of DNA, two strands with phosphorus and 80 waters, long enough to stand upright
   { id: '1BNA', name: 'B-DNA' },
-  // 637 atoms: crambin again, with its hydrogens, and 843 with every alternate conformation of its 17 residues that have them
-  { id: '1EJG', name: 'crambin + H' },
   // 1,231 atoms in each of an NMR entry's ten models
   { id: '1D3Z', name: 'ubiquitin NMR' },
+  // 1,810 atoms at 0.92 Å: two insulin molecules of two chains each, with two zinc ions, their hydrogens, 220 waters,
+  // and 2,009 atoms with every alternate conformation, 1,109 of them with the directions they move in
+  { id: '5E7W', name: 'insulin' },
   // 4,779 atoms: four chains, four hemes with their iron, and 221 waters
   { id: '4HHB', name: 'haemoglobin' },
+  // 9,829 atoms: a ring of nine pairs of light-harvesting proteins, a photosynthetic antenna, holding 27
+  // bacteriochlorophylls, each with its magnesium
+  { id: '2FKW', name: 'light-harvesting ring' },
   // 12,956 atoms: an intact antibody, four protein chains in a Y with two sugar chains
   { id: '1IGT', name: 'antibody' },
-] as const
+  // 16,755 atoms: two strands of DNA wrapped almost twice around a core of eight histones
+  { id: '1KX5', name: 'nucleosome' },
+  // 101,059 atoms: the sixty coat proteins of a small virus, closed into a shell
+  { id: '4V4M', name: 'virus capsid' },
+  // 149,338 atoms: a bacterial ribosome, its RNAs and its proteins in 56 chains
+  { id: '7K00', name: 'ribosome' },
+  // 2,440,800 atoms in 1,356 chains: the whole cone of HIV's capsid
+  { id: '3J3Q', name: 'HIV capsid' },
+  // 4,527,365 atoms in 1,574 chains: a 96 nm repeat of the doublet microtubules in a bovine sperm's tail
+  { id: '9FQR', name: 'sperm axoneme' },
+  // 11,167,649 atoms in 2,888 chains: the jumbo bacteriophage Goslar, whole
+  { id: '36ZA', name: 'jumbo phage' },
+]
 
 // The antibody, whose four chains make a Y of three lobes, each chain in its own colour, the most striking shape among
 // the examples, and the one the presets were chosen on. It's one of the examples, so that the Example list shows it
-export const firstEntry: string = '1IGT' satisfies (typeof examples)[number]['id']
+export const firstEntry: string = '1IGT'
 
 export type Status = 'idle' | 'loading' | 'ready' | 'failed'
 

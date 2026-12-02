@@ -118,7 +118,8 @@ export interface LevelContent {
 }
 
 // How many shown atoms a step of the paint takes at most, about a fiftieth of a second's work on a 2014 Mac mini, so
-// that a giant's repaint, such as its burial landing, is spread over frames, and an example's is done at once
+// that a giant's repaint, such as its burial landing, is spread over frames, and that of an example up to the ribosome
+// is done at once
 export const paintStep = 1 << 18
 
 // How many of a piece's instances at a level its typical size is taken from at most, evenly spaced among them, and its
