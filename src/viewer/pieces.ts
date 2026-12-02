@@ -283,10 +283,43 @@ export function sphereInView(planes: Float64Array, x: number, y: number, z: numb
   return true
 }
 
+// How much of a sphere lies within the view, given the view's side planes: on each side the share of its width that
+// lies inside, the four multiplied. It's 1 for a sphere wholly in view and 0 for one wholly outside any side, and moves
+// continuously between, as the pixels a piece's splats cover on screen do
+export function visibleShare(view: Float64Array, x: number, y: number, z: number, radius: number) {
+  if (!(radius > 0)) return sphereInView(view, x, y, z, 0) ? 1 : 0
+  let share = 1
+  for (let side = 0; side < 4; side++) {
+    const at = side * 4
+    const inside = (view[at] * x + view[at + 1] * y + view[at + 2] * z + view[at + 3] + radius) / (2 * radius)
+    if (inside <= 0) return 0
+    if (inside < 1) share *= inside
+  }
+  return share
+}
+
+// How much of a sphere's cost the view takes, given the view's side planes and the same widened by the margin: all of
+// it once the sphere reaches into the view, none once it lies wholly outside the margin, and between, on each side, by
+// how far it reaches into the margin from its outer edge towards the view's, the least of the sides. It moves
+// continuously as the sphere does, so that a piece crossing the margin adds its cost a little at a time
+export function viewShare(view: Float64Array, widened: Float64Array, x: number, y: number, z: number, radius: number) {
+  let share = 1
+  for (let side = 0; side < 4; side++) {
+    const at = side * 4
+    const inner = view[at] * x + view[at + 1] * y + view[at + 2] * z + view[at + 3] + radius
+    if (inner >= 0) continue
+    const outer = widened[at] * x + widened[at + 1] * y + widened[at + 2] * z + widened[at + 3] + radius
+    if (outer <= 0) return 0
+    share = Math.min(share, outer / (outer - inner))
+  }
+  return share
+}
+
 // The piece table the vertex stage reads: a texel per piece, a channel per level, whose value below 0 hides the
 // piece's instances at that level, and whose value from 0 to 1 draws them, grown that far out of their parents, from
-// nothing beyond their parents' own picture at 0 to wholly themselves at 1. It's a stack of square layers, so that a
-// change sends again only the layers it touched
+// nothing beyond their parents' own picture at 0 to wholly themselves at 1. A piece is drawn at one level at a time:
+// its chain's blobs at detail 0, its residues grown as far as its detail between 0 and 1, and its atoms as far as its
+// detail past 1. It's a stack of square layers, so that a change sends again only the layers it touched
 export const tableSide = 64
 export const texelsPerLayer = tableSide * tableSide
 export const hiddenTexel = -1

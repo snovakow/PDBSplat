@@ -16,12 +16,12 @@ import {
   startScale,
   type Pool,
 } from '../src/viewer/ellipsoidGeometry.ts'
-import { levels } from '../src/viewer/levels.ts'
+import { detailOf, levelPixels, levels } from '../src/viewer/levels.ts'
 import { startDepth } from '../src/viewer/morph.ts'
-import { pieceCount as piecesOf, PieceTable, planesSize } from '../src/viewer/pieces.ts'
+import { pieceCount as piecesOf, PieceTable, planesSize, sphereSize } from '../src/viewer/pieces.ts'
 import { invertCovariance } from '../src/viewer/rayEllipsoids.ts'
 import { poolSize, SplatContent } from '../src/viewer/splatContent.ts'
-import { drawLevel, paintStepOf, type Frames, type Stage } from '../src/viewer/splatStage.ts'
+import { drawPieces, paintStepOf, startFrames, type Stage, type View } from '../src/viewer/splatStage.ts'
 
 // A pool of slots for ellipsoids: pieces filled into stretches of slots, taken out again, reclaimed oldest unseen
 // first, the slots drawn, and the ranges of each buffer sent to the GPU
@@ -170,7 +170,7 @@ void test('the ranges sent cover exactly the slots written, in each buffer\'s ow
   assert.equal(pieces.version, piecesVersion)
 })
 
-void test('random fills, hides and reclaims keep each piece in slots of its own, and the ranges sent cover exactly the slots written', () => {
+void test('random fills, hides, reclaims, evictions and packings keep each piece in slots of its own, and the ranges sent cover exactly the slots written', () => {
   // A fixed sequence, so that a failure repeats
   let seed = 20261125
   const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647
@@ -209,6 +209,8 @@ void test('random fills, hides and reclaims keep each piece in slots of its own,
   }
   let refused = 0
   let reclaimed = 0
+  let packed = 0
+  let evicted = 0
   for (let step = 0; step < 4000; step++) {
     const frame = 1 + Math.floor(step / 12)
     const piece = 1 + Math.floor(random() * (pieceCount - 1))
@@ -235,6 +237,42 @@ void test('random fills, hides and reclaims keep each piece in slots of its own,
         held.set(piece, { slot, count })
         seen.set(piece, frame)
         for (const { written } of kinds) mark(written, slot, count)
+        // Each instance's values as its caller writes them, by its piece and its place in it
+        for (let i = 0; i < count; i++) {
+          pool.shapes[(slot + i) * shapeSize] = piece * 1000 + i
+          pool.starts[(slot + i) * shapeSize] = piece * 1000 + i
+          pool.paint[(slot + i) * slotPaintSize] = piece * 10 + (i % 10)
+        }
+      }
+    } else if (roll < 0.53) {
+      // Packed, each piece's stretch moves down below the gaps, its values with it, and every stretch moved is written
+      const before = new Map(held)
+      pool.compact()
+      let next = 0
+      for (const [holder, stretch] of [...before.entries()].sort((a, b) => a[1].slot - b[1].slot)) {
+        if (stretch.slot !== next) {
+          held.set(holder, { slot: next, count: stretch.count })
+          for (const { written } of kinds) mark(written, next, stretch.count)
+        }
+        for (let i = 0; i < stretch.count; i++) {
+          assert.equal(pool.shapes[(next + i) * shapeSize], holder * 1000 + i)
+          assert.equal(pool.starts[(next + i) * shapeSize], holder * 1000 + i)
+          assert.equal(pool.paint[(next + i) * slotPaintSize], holder * 10 + (i % 10))
+        }
+        next += stretch.count
+      }
+      packed++
+    } else if (roll < 0.56) {
+      // Evicted down to a few slots, the pieces not seen this frame give theirs up, longest unseen first
+      const kept = Math.floor(random() * 30)
+      const unseen = [...held.keys()].filter((holder) => (seen.get(holder) ?? 0) < frame).sort((a, b) => (seen.get(a) ?? 0) - (seen.get(b) ?? 0) || a - b)
+      let left = unseen.reduce((sum, holder) => sum + (held.get(holder)?.count ?? 0), 0)
+      pool.evict(frame, kept)
+      for (const holder of unseen) {
+        if (left <= kept) break
+        left -= held.get(holder)?.count ?? 0
+        free(holder)
+        evicted++
       }
     } else if (roll < 0.6) {
       pool.hide(piece)
@@ -282,12 +320,14 @@ void test('random fills, hides and reclaims keep each piece in slots of its own,
       extent = Math.max(extent, slot + count)
     }
     assert.equal(pool.extent, extent)
+    assert.equal(pool.heldTotal, [...held.values()].reduce((sum, { count }) => sum + count, 0))
     assert.equal(pool.geometry.instanceCount, extent)
     assert.deepEqual([...pool.pieces.subarray(0, extent)], [...owner.subarray(0, extent)])
   }
   // The sequence reaches the refusals and the reclaims it's meant to test
   assert.ok(refused > 50, `${refused} refused`)
   assert.ok(reclaimed > 200, `${reclaimed} reclaimed`)
+  assert.ok(packed > 50 && evicted > 50, `${packed} packed, ${evicted} evicted`)
 })
 
 void test('the buffers are interleaved, sent by ranges, and never re-sent whole each render', () => {
@@ -365,7 +405,31 @@ void test("a slot holds its instance, what it grows from out of its parent, and 
     filledFrom: levels.map(() => null),
     table,
   }
-  const planes = new Float64Array(planesSize)
+  // A view from far along z with every piece in it, planes of nought holding every sphere, its height setting the
+  // first piece's detail under no budget, found by halving the scale it's drawn at, as the detail rises with it
+  const viewOf = (detail: number): View => {
+    const at = sphereSize
+    const sizes = [content.pieceSizes[2], content.pieceSizes[3]] as const
+    let low = 1e-9
+    let high = 1e9
+    for (let step = 0; step < 200; step++) {
+      const middle = Math.sqrt(low * high)
+      if (detailOf(middle, ...sizes) < detail) low = middle
+      else high = middle
+    }
+    const distance = 1e6
+    // At a field of view of 90°, the pixels a unit spans at a depth are half the height over the depth
+    return {
+      planes: new Float64Array(planesSize),
+      widened: new Float64Array(planesSize),
+      eye: new Float64Array([content.spheres[at], content.spheres[at + 1], content.spheres[at + 2] - distance]),
+      forward: new Float64Array([0, 0, 1]),
+      height: high * levelPixels * 2 * distance,
+      fov: 90,
+      budget: Infinity,
+      layered: true,
+    }
+  }
   // Each slot a level's pool holds, with its instance and its parent's in the level after
   const slotsOf = (level: number) => {
     const owned = content.levels[level]
@@ -381,8 +445,8 @@ void test("a slot holds its instance, what it grows from out of its parent, and 
     return { pool, slots }
   }
   for (const level of [0, 1, 2]) {
-    const state: Frames = { level, grown: 0.5, frame: 0, stale: true, planes: new Float64Array(planesSize) }
-    drawLevel(stage, content, level, state, planes, 0.5)
+    // The first piece half grown at the atoms and the residues, and at its chain's blob
+    drawPieces(stage, content, startFrames(), viewOf(level === 0 ? 1.5 : level === 1 ? 0.5 : 0))
     const { pool, slots } = slotsOf(level)
     assert.equal(slots.length, level === 0 ? 24 : level === 1 ? 6 : 2)
     const parentLevel = content.parentOf(level)
@@ -425,8 +489,12 @@ void test("a slot holds its instance, what it grows from out of its parent, and 
       }
     }
     if (parentLevel?.blobs) assert.equal(carried.size, parentLevel.blobs.grouping.count)
-    // The piece table holds how far the pieces have grown
-    assert.equal(table.values[4 + level], 0.5)
+    // The piece table holds how far the first piece has grown, a chain's blob wholly, and hides it at the other levels
+    for (let other = 0; other < levels.length; other++) {
+      const value = table.values[4 + other]
+      if (other !== level) assert.equal(value, -1)
+      else assert.ok(Math.abs(value - (level === 2 ? 1 : 0.5)) < 1e-6, `level ${level}: ${value}`)
+    }
   }
 
   // Repainted by element, every slot's own paint and its parent's follow

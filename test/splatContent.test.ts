@@ -20,6 +20,7 @@ import {
   type DrawnInstances,
 } from '../src/viewer/pieces.ts'
 import { SplatContent } from '../src/viewer/splatContent.ts'
+import { ContentBuild } from '../src/viewer/splatStage.ts'
 
 // The splats' content of an entry as it arrives, grown a batch at a time, against the same content built from the
 // whole entry at once, and that against what each level's own rules give for the whole entry
@@ -71,6 +72,8 @@ function entryAtoms(): Partial<AtomRecord>[] {
   for (let water = 0; water < 24; water++) {
     atoms.push({ chain: water % 2 ? 'A' : 'C', labelChain: 'E', residueNumber: 400 + water, residueName: 'HOH', element: 'O', water: true, polymer: false, x: water * 2, y: -60, z: 10 })
   }
+  // An ion of an element no earlier atom has, as an entry's last batch may bring
+  atoms.push({ chain: 'B', labelChain: 'F', residueNumber: 500, residueName: 'ZN', element: 'Zn', atomName: 'ZN', polymer: false, x: 5, y: -20, z: 4 })
   return atoms
 }
 
@@ -178,7 +181,9 @@ void test('content grown batch by batch is the content built whole, but for sphe
         assert.deepEqual(a.paint.subarray(0, blobs * paintSize), b.paint.subarray(0, blobs * paintSize))
       }
     })
-    assert.deepEqual(grown.diameters, whole.diameters)
+    const pieces = whole.atoms.sizes.length
+    assert.deepEqual(grown.pieceSizes.subarray(0, pieces * 2), whole.pieceSizes.subarray(0, pieces * 2))
+    assert.deepEqual(grown.pieceVariances.subarray(0, pieces * levels.length), whole.pieceVariances.subarray(0, pieces * levels.length))
     assert.deepEqual(grown.offered, whole.offered)
     assert.equal(grown.reach, whole.reach)
     // Each piece's sphere grew to hold every instance it draws at every level
@@ -272,7 +277,6 @@ for (const byLayer of [false, true]) {
     assert.deepEqual(content.weights.subarray(0, shown.count), weights)
     const drawn: DrawnInstances[] = [{ spans: atoms, centers, covariances }]
     let reach = ellipsoidsReach(centers, covariances, { x: 0, y: 0, z: 0 })
-    const diameters = [typicalDiameter(covariances, surfaceDeviations)]
     for (const level of ['residues', 'chains'] as const) {
       const grouping = levelGroups(structure, shown, level, layers)
       const placed = merged[level]
@@ -289,13 +293,34 @@ for (const byLayer of [false, true]) {
       assert.deepEqual(owned.paint.subarray(0, grouping.count * paintSize), blobPaint)
       drawn.push({ spans, centers: placed.centers, covariances: blobs })
       reach = Math.max(reach, ellipsoidsReach(placed.centers, blobs, { x: 0, y: 0, z: 0 }))
-      diameters.push(typicalDiameter(blobs, surfaceDeviations))
     }
     // Piece 0 is no piece, and draws nothing
     const pieces = (structure.chains.count + 1) * sphereSize
     assert.deepEqual(content.spheres.subarray(sphereSize, pieces), pieceSpheres(drawn).subarray(sphereSize))
     assert.equal(content.reach, reach)
-    assert.deepEqual(content.diameters, diameters)
+    // Each piece's sizes, the median drawn diameter of 64 of its atoms evenly spaced in its order and of 64 of its
+    // residues' blobs, or all where it has fewer, and at each level the sum of its instances' mean variances, its atoms'
+    // taken as their sample's mean
+    for (let piece = 1; piece < atoms.sizes.length; piece++) {
+      const sizes: number[] = []
+      for (let level = 0; level < levels.length; level++) {
+        const { spans, covariances: shapes } = drawn[level]
+        const owned: number[] = []
+        for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) for (let i = spans.start[s]; i < spans.end[s]; i++) owned.push(i)
+        const taken = Math.min(owned.length, 64)
+        const sample = Array.from({ length: taken }, (_, k) => owned[Math.floor(((k + 0.5) * owned.length) / taken)])
+        const variance = (i: number) => (shapes[i * 6] + shapes[i * 6 + 3] + shapes[i * 6 + 5]) / 3
+        const summed = (level === 0 ? sample : owned).reduce((sum, i) => sum + variance(i), 0)
+        const expected = level === 0 ? (summed / taken) * owned.length : summed
+        const actual = content.pieceVariances[piece * levels.length + level]
+        assert.ok(Math.abs(actual - expected) <= 1e-9 * Math.max(1, expected), `piece ${piece} level ${level}: ${actual} is not ${expected}`)
+        if (level === 2) continue
+        const diameters = sample.map((i) => 2 * surfaceDeviations * Math.sqrt(variance(i)))
+        sizes.push(typicalDiameter(Float32Array.from(diameters.flatMap((d) => [(d / 4) ** 2, 0, 0, (d / 4) ** 2, 0, (d / 4) ** 2])), surfaceDeviations))
+      }
+      assert.ok(Math.abs(content.pieceSizes[piece * 2] - sizes[0]) < 1e-5, `piece ${piece} atoms' size`)
+      assert.ok(Math.abs(content.pieceSizes[piece * 2 + 1] - Math.max(sizes[1], sizes[0])) < 1e-5, `piece ${piece} residues' size`)
+    }
 
     // Each atom's parent is its residue's blob in its layer, and each residue blob's its chain's blob in the same layer;
     // each blob is carried by its member nearest its centre
@@ -372,7 +397,9 @@ void test('content that takes blobs merged again for new layers in place is the 
       }
     })
     assert.deepEqual(content.levels[0]?.parents?.subarray(0, shown.count), fresh.levels[0]?.parents?.subarray(0, shown.count))
-    assert.deepEqual(content.diameters, fresh.diameters)
+    const pieces = fresh.atoms.sizes.length
+    assert.deepEqual(content.pieceSizes.subarray(0, pieces * 2), fresh.pieceSizes.subarray(0, pieces * 2))
+    assert.deepEqual(content.pieceVariances.subarray(0, pieces * levels.length), fresh.pieceVariances.subarray(0, pieces * levels.length))
     assert.equal(content.reach, fresh.reach)
     // A piece one of whose atoms moved is filled again, and its sphere still holds every instance it draws
     if (layers === picked) assert.deepEqual(changed, [1])
@@ -384,6 +411,64 @@ void test('content that takes blobs merged again for new layers in place is the 
         const { centers, covariances } = owned.blobs
         const reach = Math.hypot(centers[i * 3] - content.spheres[at], centers[i * 3 + 1] - content.spheres[at + 1], centers[i * 3 + 2] - content.spheres[at + 2]) + ellipsoidExtent(covariances, i * covarianceSize)
         assert.ok(reach <= content.spheres[at + 3], `level ${level} instance ${i} of piece ${piece}`)
+      }
+    }
+  }
+})
+
+void test('content built aside a stretch of atoms at a time, then painted through, is the content built at once', () => {
+  for (const layered of [false, true]) {
+    const [structure] = arriving(entryAtoms(), Infinity)
+    const inputs = inputsOf(structure)
+    const { shown, choice, paint } = inputs
+    const layers = layered ? someLayers(shown.count) : null
+    const merged = layered ? mergeLevels(structure, choice, layers) : inputs.merged
+    const atOnce = new SplatContent(structure, shown, choice, 'auto', shape, vdwRadii(structure.elements), new Group(), () => () => undefined)
+    assert.ok(atOnce.grow(structure, shown, merged, [0, 0, 0], slots))
+    while (!atOnce.paintedFrom(paint)) atOnce.paintOnward(paint, () => undefined)
+    // Each step ends where a residue does, so it takes a few atoms more than it's given at most
+    const content = new SplatContent(structure, shown, choice, 'auto', shape, vdwRadii(structure.elements), new Group(), () => () => undefined)
+    const build = new ContentBuild(content, structure, shown, merged, [0, 0, 0], slots, 50)
+    let steps = 0
+    let result = 'going'
+    // A clock that has run out by every step's end, so that each call does one step
+    while (result === 'going') {
+      result = build.step(0, paint, () => 1)
+      steps++
+      assert.ok(steps < 1000)
+    }
+    assert.equal(result, 'done')
+    assert.ok(steps > shown.count / 60, `${steps} steps`)
+    assert.ok(content.paintedFrom(paint))
+    const count = shown.count
+    assert.deepEqual(content.atoms, atOnce.atoms)
+    assert.deepEqual(content.atomPaint.subarray(0, count * paintSize), atOnce.atomPaint.subarray(0, count * paintSize))
+    levels.forEach((_, level) => {
+      const a = content.levels[level]
+      const b = atOnce.levels[level]
+      assert.ok(a && b)
+      assert.deepEqual(a.spans, b.spans, `level ${level}`)
+      assert.deepEqual(a.parents?.subarray(0, count), b.parents?.subarray(0, count))
+      if (a.blobs && b.blobs) {
+        const blobs = b.blobs.grouping.count
+        assert.equal(a.blobs.grouping.count, blobs)
+        assert.deepEqual(a.blobs.grouping.groups.subarray(0, count), b.blobs.grouping.groups.subarray(0, count))
+        assert.deepEqual(a.blobs.covariances.subarray(0, blobs * covarianceSize), b.blobs.covariances.subarray(0, blobs * covarianceSize))
+        assert.deepEqual(a.paint.subarray(0, blobs * paintSize), b.paint.subarray(0, blobs * paintSize))
+        assert.deepEqual(a.carriers?.subarray(0, blobs), b.carriers?.subarray(0, blobs))
+      }
+    })
+    const pieces = atOnce.atoms.sizes.length
+    assert.deepEqual(content.pieceSizes.subarray(0, pieces * 2), atOnce.pieceSizes.subarray(0, pieces * 2))
+    assert.deepEqual(content.pieceVariances.subarray(0, pieces * levels.length), atOnce.pieceVariances.subarray(0, pieces * levels.length))
+    // Every piece's sphere holds every instance it draws
+    for (let level = 0; level < levels.length; level++) {
+      const owned = content.levels[level]
+      for (const { piece, i } of instancesOf(content, level)) {
+        const at = piece * sphereSize
+        const centre = owned?.blobs ? owned.blobs.centers.subarray(i * 3, i * 3 + 3) : structure.atoms.positions.subarray(shown.rows[i] * 3, shown.rows[i] * 3 + 3)
+        const reach = Math.hypot(centre[0] - content.spheres[at], centre[1] - content.spheres[at + 1], centre[2] - content.spheres[at + 2])
+        assert.ok(reach <= content.spheres[at + 3], `level ${level} piece ${piece}`)
       }
     }
   }

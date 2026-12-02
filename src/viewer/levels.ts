@@ -233,8 +233,9 @@ export function typicalDiameter(covariances: Float32Array, cutoff: number) {
   return medianOf(diameters)
 }
 
-// How many pixels across a level's typical Gaussian must still be for that level to be drawn, chosen by eye on the
-// GroEL–GroES complex: a splat drawn smaller costs its draw for nothing the eye can use
+// How many pixels across a level's typical Gaussian must be for that level to be drawn whole, at the least, chosen by
+// eye on the GroEL–GroES complex: a splat drawn smaller costs its draw for nothing the eye can use. Where a budget
+// binds, the threshold rises above it
 export const levelPixels = 4
 
 // The pixels a unit of length spans on screen at a view depth: the viewport's height over the height the view spans
@@ -243,23 +244,220 @@ export function pixelsPerUnit(viewportHeight: number, fov: number, depth: number
   return viewportHeight / (2 * depth * Math.tan((fov * Math.PI) / 360))
 }
 
-// The level drawn for the whole structure, by its place in levels, given the levels' typical diameters, finest first,
-// and the pixels a unit of them spans: under auto the finest level offered whose typical Gaussian still spans the
-// pixels a level needs, or the coarsest offered where none does, and under a fixed Detail that level, or the finest one
-// offered past it where it isn't. A level is offered only where all its instances fit its pool, and the coarsest always
-// is; a level not offered may give any diameter
-export function levelDrawn(detail: Detail, offered: readonly boolean[], diameters: readonly number[], pixels: number) {
+// The level a fixed Detail draws, by its place in levels: that level, or the finest one past it that's offered where
+// it isn't. A level is offered only where all its instances fit its pool, and the coarsest always is
+export function fixedLevel(detail: Level, offered: readonly boolean[]) {
   const coarsest = levels.length - 1
-  if (detail !== 'auto') {
-    let level = levels.indexOf(detail)
-    while (level < coarsest && !offered[level]) level++
-    return level
+  let level = levels.indexOf(detail)
+  while (level < coarsest && !offered[level]) level++
+  return level
+}
+
+// A piece's detail runs from 0, its chain's blobs, through 1, its residues' blobs, to 2, its atoms, and a level grows
+// out of the one coarser as its typical size on screen rises from this share of the threshold to the threshold itself.
+// The bands lie below the threshold, so that a part whose typical size reaches it is drawn wholly at that level, as a
+// rule of one level for the whole structure would draw it
+export const bandStart = 2 / 3
+
+// How far a value has come through a band, from 0 at its start or below to 1 at its end or above
+function throughBand(value: number, start: number, end: number) {
+  if (value <= start) return 0
+  if (value >= end) return 1
+  return (value - start) / (end - start)
+}
+
+// Writes into target the scales, in pixels a unit spans for each pixel of the threshold, between which a piece's
+// residues grow out of its chain's blobs, and its atoms out of its residues, given its atoms' and its residues' typical
+// diameters: each from where its typical size is two thirds of the threshold to where it's the threshold. Residues are
+// taken as no smaller than their atoms, and where they're less than half as large again, so that the two bands would
+// overlap, the residues' band ends, and the atoms' starts, where the two meet, at the mean of the residues' start and
+// the atoms' end by ratio, so that each band keeps a width
+export function detailBands(target: Float64Array, atomSize: number, residueSize: number) {
+  const residue = Math.max(residueSize, atomSize)
+  const residuesFrom = bandStart / residue
+  const atomsTo = 1 / atomSize
+  const split = Math.min(1 / residue, Math.sqrt(residuesFrom * atomsTo))
+  target[0] = residuesFrom
+  target[1] = split
+  target[2] = Math.max(bandStart / atomSize, split)
+  target[3] = atomsTo
+}
+
+// The bands of the piece the detail is taken for
+const bands = new Float64Array(4)
+
+// A piece's detail, given the pixels a unit spans at its distance for each pixel of the threshold, and its atoms' and
+// its residues' typical diameters: how far its residues have grown through their band, plus how far its atoms have
+// through theirs. It rises continuously and never falls as the scale grows, and it's 2 at an infinite scale
+export function detailOf(scale: number, atomSize: number, residueSize: number) {
+  detailBands(bands, atomSize, residueSize)
+  return throughBand(scale, bands[0], bands[1]) + throughBand(scale, bands[2], bands[3])
+}
+
+// The scale below which a piece's detail is 0, and the one from which it's its finest, given that finest
+function detailFrom(atomSize: number, residueSize: number, finest: number) {
+  if (finest <= 0) return Infinity
+  detailBands(bands, atomSize, residueSize)
+  return bands[0]
+}
+function detailTo(atomSize: number, residueSize: number, finest: number) {
+  if (finest <= 0) return Infinity
+  detailBands(bands, atomSize, residueSize)
+  return finest >= 2 ? bands[3] : bands[1]
+}
+
+// The square pixels a splat's rectangle covers for each square of its standard deviation in pixels: it reaches two
+// deviations out on each side of its centre, so it's four deviations across
+export const quadPixels = 16
+
+// What a drawn instance costs beyond its own size, in the square pixels of the rectangle it's priced as. Each costs
+// the work of its corners wherever it is, and one on screen the pixel or so the vertex stage widens it by, and for
+// the spheres, which write each pixel's depth into every sample of a multisampled target, the work of rasterising it,
+// which an instance a few pixels across costs far more of than its own pixels. Measured on a 2014 Mac mini's Intel Iris
+// at 1200 by 713 against the frame time of 1AON, 4V4M and 7K00 drawn whole at their opening views and twice as near:
+// about 1.7 ns a square pixel of rectangle, 60 ns an instance's corners, and a further microsecond for each sphere
+export const vertexPixels = 40
+export const rasterPixels = { layered: 600, soft: quadPixels * 0.3 }
+
+// The quad pixels the pieces drawn under auto may cost a frame, as they're priced, for the spheres, layered by depth,
+// and for the soft splats, summed or glowing: on a 2014 Mac mini's Intel Iris at 1200 by 713, what the opening look
+// draws at about fifteen frames a second, ambient occlusion's depth pass and bloom included, which the antibody the
+// page opens on fits whole, and what the soft splats draw at about twenty
+export const quadBudgets = { layered: 10e6, soft: 19e6 }
+
+// How much more than the level coarser a level is priced at, at the least, where its own instances would cost no
+// more, so that a piece's price rises all through its bands and a threshold's cost is never flat while a detail moves
+export const levelRise = 0.05
+
+// What the pieces in view cost at their details, kept in arrays made for as many pieces as there are so that pricing
+// them allocates nothing. What an instance on screen costs to rasterise, beyond its corners and its pixels, as the
+// composite drawn sets it. For each piece listed: which piece it is; its share of its instances' corners, which fades
+// from nothing at the edge of the margin around the view to all of it once its sphere reaches into the view; its share
+// of what's on screen, the share of its sphere that lies within the view, as nothing off screen is rasterised; the
+// pixels a unit spans at its distance; its atoms' and residues' typical diameters; the finest detail it may take; and
+// for each level, in the levels' order, how many instances it draws there and the sum of their mean variances, a third
+// of each covariance's trace
+export class PieceCosts {
+  count = 0
+  raster = rasterPixels.layered
+  readonly pieces: Uint32Array
+  readonly weights: Float64Array
+  readonly visible: Float64Array
+  readonly pixels: Float64Array
+  readonly atomSizes: Float64Array
+  readonly residueSizes: Float64Array
+  readonly finest: Uint8Array
+  readonly instances: Float64Array
+  readonly variances: Float64Array
+  // The pieces whose detail may still move while the threshold is solved, and the scales between which each moves
+  private readonly active: Uint32Array
+  private readonly from: Float64Array
+  private readonly to: Float64Array
+  // While a threshold is solved: the cost of the pieces set aside, and how many of the listed ones may still move
+  private fixed = 0
+  private moving = 0
+
+  constructor(capacity: number) {
+    this.pieces = new Uint32Array(capacity)
+    this.weights = new Float64Array(capacity)
+    this.visible = new Float64Array(capacity)
+    this.pixels = new Float64Array(capacity)
+    this.atomSizes = new Float64Array(capacity)
+    this.residueSizes = new Float64Array(capacity)
+    this.finest = new Uint8Array(capacity)
+    this.instances = new Float64Array(capacity * levels.length)
+    this.variances = new Float64Array(capacity * levels.length)
+    this.active = new Uint32Array(capacity)
+    this.from = new Float64Array(capacity)
+    this.to = new Float64Array(capacity)
   }
-  let last = coarsest
-  for (let level = 0; level < levels.length; level++) {
-    if (!offered[level]) continue
-    if (diameters[level] * pixels >= levelPixels) return level
-    last = level
+
+  get capacity() {
+    return this.pieces.length
   }
-  return last
+
+  // A listed piece's detail under a threshold
+  detail(k: number, threshold: number) {
+    return Math.min(this.finest[k], detailOf(this.pixels[k] / threshold, this.atomSizes[k], this.residueSizes[k]))
+  }
+
+  // What a listed piece costs at a detail, in square pixels: its levels' instances priced at their rectangles, each the
+  // size of its covariance at the piece's distance, at the share of the piece on screen, and each instance's corners at
+  // the piece's share of them and its rasterising at its share on screen; a piece between two levels at the finer
+  // level's instances, its rectangles' pixels mixed from the coarser's to the finer's. That's no less than what's
+  // drawn, as the morph's carrier shrinks from its parent's rectangle to its own and the others grow from almost
+  // nothing, and it never falls as the detail rises
+  price(k: number, detail: number) {
+    const at = k * levels.length
+    const { instances, variances } = this
+    const scale = quadPixels * this.pixels[k] * this.pixels[k] * this.visible[k]
+    const chains = scale * variances[at + 2]
+    const residues = Math.max(scale * variances[at + 1], chains * (1 + levelRise))
+    const atoms = Math.max(scale * variances[at], residues * (1 + levelRise))
+    const work = vertexPixels * this.weights[k] + this.raster * this.visible[k]
+    const chainCount = instances[at + 2]
+    const residueCount = Math.max(instances[at + 1], chainCount)
+    const atomCount = Math.max(instances[at], residueCount)
+    if (detail <= 0) return chains + work * chainCount
+    if (detail <= 1) return chains + detail * (residues - chains) + work * residueCount
+    return residues + (detail - 1) * (atoms - residues) + work * atomCount
+  }
+
+  // What the pieces listed cost under a threshold
+  total(threshold: number) {
+    let sum = 0
+    for (let k = 0; k < this.count; k++) sum += this.price(k, this.detail(k, threshold))
+    return sum
+  }
+
+  // The least threshold, no less than levelPixels, under which the pieces listed cost no more than a budget, or
+  // Infinity where even every piece at its chain's blobs costs more. The cost rises continuously with the scale, the
+  // threshold's inverse, but for a step up where a piece starts a band, and strictly wherever a detail moves, so that
+  // the threshold found moves continuously with the pieces' distances and shares. It's found by halving the range of
+  // the scale, the pieces whose detail can no longer move within it set aside at their cost
+  thresholdFor(budget: number) {
+    if (!(budget < Infinity) || this.total(levelPixels) <= budget) return levelPixels
+    const { active, from, to, count } = this
+    for (let k = 0; k < count; k++) {
+      from[k] = detailFrom(this.atomSizes[k], this.residueSizes[k], this.finest[k]) / this.pixels[k]
+      to[k] = detailTo(this.atomSizes[k], this.residueSizes[k], this.finest[k]) / this.pixels[k]
+      active[k] = k
+    }
+    this.moving = count
+    this.fixed = 0
+    let low = 0
+    let high = 1 / levelPixels
+    this.settle(low, high)
+    if (this.costAt(Number.MIN_VALUE) > budget) return Infinity
+    for (let step = 0; step < 60 && high - low > high * 1e-12; step++) {
+      const middle = (low + high) / 2
+      if (this.costAt(middle) <= budget) low = middle
+      else high = middle
+      this.settle(low, high)
+    }
+    return low > 0 ? 1 / low : Infinity
+  }
+
+  // Sets aside, at their cost, the pieces whose detail can't move while the scale lies between two values
+  private settle(low: number, high: number) {
+    const { active, from, to } = this
+    let kept = 0
+    for (let i = 0; i < this.moving; i++) {
+      const k = active[i]
+      if (to[k] <= low) this.fixed += this.price(k, this.finest[k])
+      else if (from[k] >= high) this.fixed += this.price(k, 0)
+      else active[kept++] = k
+    }
+    this.moving = kept
+  }
+
+  // What the pieces cost at a scale, those set aside at the cost they were set aside at
+  private costAt(scale: number) {
+    let sum = this.fixed
+    for (let i = 0; i < this.moving; i++) {
+      const k = this.active[i]
+      sum += this.price(k, this.detail(k, 1 / scale))
+    }
+    return sum
+  }
 }

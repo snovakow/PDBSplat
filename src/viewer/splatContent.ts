@@ -6,12 +6,13 @@
 import { Ray, type Object3D } from 'three'
 import type { Detail } from '../options.ts'
 import { hiddenLayer, partLayer, wholeLayer, type MergedLevels } from '../pdb/merge.ts'
+import { vdwRadius } from '../pdb/elements.ts'
 import { chainOf, roomToGrow, sameChoice, type ShownAtoms, type ShownChoice, type Structure } from '../pdb/structure.ts'
 import type { PickTest } from '../store.ts'
 import { isPickable, paintAtoms, paintMergedRange, type TablePaint } from './atomTable.ts'
 import { covarianceSize, ellipsoidExtent, paintSize, surfaceDeviations } from './ellipsoidGeometry.ts'
 import { writeAtomShape, type AtomShape } from './ellipsoids.ts'
-import { drawnDiameter, levels, medianOf, noGroup, type Grouping, type Level } from './levels.ts'
+import { drawnDiameter, levels, noGroup, type Grouping, type Level } from './levels.ts'
 import { cutAlong } from './nearPlane.ts'
 import {
   atomSpans,
@@ -84,25 +85,22 @@ export function fittingLevels(shownCount: number, merged: MergedLevels | null, s
     .join('')
 }
 
-// The levels Detail builds for an entry: every level under auto, and otherwise the one it asks for, followed by the
-// coarser ones as far as the first whose pool holds all of the entry's, so that one level always fits, and the one
-// after that too where the level is drawn growing out of its parent's, whose blobs it then needs
-export function builtLevels(detail: Detail, structure: Structure, morphing = false): readonly Level[] {
+// The levels Detail builds for an entry: every level under auto, each piece drawn at its own and grown out of the
+// next, and otherwise the one it asks for, followed by the coarser ones as far as the first whose pool holds all of the
+// entry's, so that one level always fits, each drawn whole
+export function builtLevels(detail: Detail, structure: Structure): readonly Level[] {
   if (detail === 'auto') return levels
   const built: Level[] = []
   for (let index = levels.indexOf(detail); index < levels.length; index++) {
     built.push(levels[index])
-    if (entryCount(structure, levels[index]) <= poolCapacity[levels[index]]) {
-      if (morphing && index + 1 < levels.length) built.push(levels[index + 1])
-      break
-    }
+    if (entryCount(structure, levels[index]) <= poolCapacity[levels[index]]) break
   }
   return built
 }
 
 // Whether Detail builds a merged level for an entry, whose blobs the loader merges
-export function buildsMerged(detail: Detail, structure: Structure, morphing = false) {
-  return builtLevels(detail, structure, morphing).some((level) => level !== 'atoms')
+export function buildsMerged(detail: Detail, structure: Structure) {
+  return builtLevels(detail, structure).some((level) => level !== 'atoms')
 }
 
 // A level as its pool is filled from it: the instances each piece owns, a merged level's blobs with its members'
@@ -123,13 +121,10 @@ export interface LevelContent {
 // that a giant's repaint, such as its burial landing, is spread over frames, and an example's is done at once
 export const paintStep = 1 << 18
 
-// How many of a level's instances its typical size is taken from at most, evenly spaced among them: every one of a
-// level of up to 65,536, as every example's are, and while the entry arrives fewer, taken again only as the count grows
-// by a margin, the chains' blobs, which change as they grow, aside, so that neither a batch's cost nor the last's grows
-// with all that came before it
-const wholeSample = 1 << 16
-const arrivingSample = 1 << 12
-const arrivingGrowth = 1.25
+// How many of a piece's instances at a level its typical size is taken from at most, evenly spaced among them, and its
+// atoms' summed variance, as their shapes aren't kept: enough for a median that stands from one piece to the next
+// alike, at a cost per piece that doesn't grow with it
+const pieceSample = 64
 
 // How many instances the exact reach works through in a step at most, so that a giant's is spread over frames
 const reachStep = 1 << 18
@@ -226,12 +221,10 @@ interface ReachWork {
 
 export class SplatContent {
   // What it was made for, which it keeps: the entry, as every snapshot of it names it, the shown atoms' choice, Detail,
-  // whether its level is drawn growing out of its parent's, the atoms' shape and their elements' radii, and the levels
-  // built
+  // the atoms' shape and their elements' radii, and the levels built
   readonly entry: object
   readonly choice: ShownChoice
   readonly detail: Detail
-  readonly morphing: boolean
   readonly shape: AtomShape
   readonly radii: number[]
   readonly built: readonly Level[]
@@ -241,15 +234,18 @@ export class SplatContent {
   shown: ShownAtoms
   merged: MergedLevels | null = null
   // The shown atoms' spans, which the pick walks at every level, each level's content, each shown atom's weight in its
-  // blobs, its van der Waals volume, and its paint, each piece's sphere, each level's typical drawn diameter, which
-  // auto switches by, and which levels are offered, as their instances fit their pools
+  // blobs, its van der Waals volume, and its paint, each piece's sphere, and which levels are offered, as their
+  // instances fit their pools. Under auto, for each piece, its atoms' and its residues' typical drawn diameters, which
+  // its detail follows, and for each level, in the levels' order, the sum of its instances' mean variances, a third of
+  // each covariance's trace, which its cost there is priced by
   atoms: PieceSpans = noPieces
   readonly levels: (LevelContent | null)[]
   weights = new Float32Array(0)
   atomPaint = new Uint8ClampedArray(0)
   spheres = new Float64Array(0)
-  readonly diameters: number[] = levels.map(() => 0)
   readonly offered: boolean[] = levels.map(() => false)
+  pieceSizes = new Float64Array(0)
+  pieceVariances = new Float64Array(0)
   // How far from the structure's centre what's drawn reaches: from the pieces' spheres while the entry arrives, and
   // exactly once it has
   reach = 0
@@ -257,9 +253,6 @@ export class SplatContent {
   painted: TablePaint | null = null
   paintedTo = 0
 
-  // The count each level's typical size was last taken at, and whether it was taken once the entry had all arrived
-  private readonly diametersAt: number[] = levels.map(() => 0)
-  private readonly diametersExact: boolean[] = levels.map(() => false)
   // Each residue's first blob and how many it has, by its row, as the residues' blobs are numbered together; each
   // chain's blob in each layer, by its row times the layers plus the layer, or -1 before its first shown atom there;
   // and each chain blob's weighted sums of its members' covariances and paint so far, with their weights
@@ -275,7 +268,9 @@ export class SplatContent {
   private drawn: DrawnLevel[] | null = null
   // The pick's walk through the pieces, for as many as there are
   private walk = new PieceWalk(0)
-  readonly unregister: () => void
+  // The pointer's ray tested against what it draws, and what takes that pick away from the store's list where it's on it
+  readonly pickTest: PickTest
+  unregister: () => void = () => undefined
 
   constructor(
     structure: Structure,
@@ -286,24 +281,23 @@ export class SplatContent {
     radii: number[],
     structureObject: Object3D,
     register: (pick: PickTest) => () => void,
-    morphing = false,
   ) {
     this.entry = structure.arrival ?? structure
     this.structure = structure
     this.shown = { ...shown, count: 0 }
     this.choice = choice
     this.detail = detail
-    this.morphing = morphing
     this.shape = shape
     this.radii = radii
-    this.built = builtLevels(detail, structure, morphing)
+    this.built = builtLevels(detail, structure)
     this.structureObject = structureObject
     this.levels = levels.map(() => null)
     for (const level of this.built) {
       const blobs = level === 'atoms' ? null : { centers: new Float32Array(0), covariances: new Float32Array(0), grouping: { groups: new Uint32Array(0), count: 0 } }
       this.levels[levels.indexOf(level)] = { spans: noPieces, blobs, paint: new Uint8ClampedArray(0), offered: false, parents: null, carriers: null }
     }
-    this.unregister = register(this.pick(structureObject))
+    this.pickTest = this.pick(structureObject)
+    this.unregister = register(this.pickTest)
   }
 
   // The level an instance of a level grows out of, the next one built, which holds its parents, or null where none is
@@ -314,8 +308,8 @@ export class SplatContent {
   }
 
   // Whether it can grow into a later snapshot of its entry with these shown atoms and blobs: the same entry, choice,
-  // Detail, morph and shape, placed by the same object, no fewer atoms, blobs merged by the same layers, and tensors
-  // that haven't arrived to change an ellipsoid already drawn
+  // Detail and shape, placed by the same object, no fewer atoms, blobs merged by the same layers, and tensors that
+  // haven't arrived to change an ellipsoid already drawn
   growsInto(
     structure: Structure,
     choice: ShownChoice,
@@ -323,7 +317,6 @@ export class SplatContent {
     shape: AtomShape,
     merged: MergedLevels | null,
     structureObject: Object3D,
-    morphing = false,
   ) {
     const { arrival } = structure
     const tensorsCame = this.shape.ellipsoids && this.structure.tensors !== structure.tensors
@@ -333,7 +326,6 @@ export class SplatContent {
       arrival === this.entry &&
       sameChoice(choice, this.choice) &&
       detail === this.detail &&
-      morphing === this.morphing &&
       shape.scale === this.shape.scale &&
       shape.thermal === this.shape.thermal &&
       shape.ellipsoids === this.shape.ellipsoids &&
@@ -344,8 +336,8 @@ export class SplatContent {
   }
 
   // Whether it can take blobs merged again for other layers in place of its own: content of the same entry, all of it
-  // arrived and grown through, the same shown atoms, choice, Detail, morph, shape and object, and blobs of that choice
-  // merged by other layers than its own
+  // arrived and grown through, the same shown atoms, choice, Detail, shape and object, and blobs of that choice merged
+  // by other layers than its own
   relayers(
     structure: Structure,
     shown: ShownAtoms,
@@ -354,7 +346,6 @@ export class SplatContent {
     shape: AtomShape,
     merged: MergedLevels | null,
     structureObject: Object3D,
-    morphing = false,
   ) {
     return (
       merged !== null &&
@@ -366,7 +357,6 @@ export class SplatContent {
       shown === this.shown &&
       sameChoice(choice, this.choice) &&
       detail === this.detail &&
-      morphing === this.morphing &&
       shape.scale === this.shape.scale &&
       shape.thermal === this.shape.thermal &&
       shape.ellipsoids === this.shape.ellipsoids &&
@@ -592,16 +582,14 @@ export class SplatContent {
       this.carryChains(Array.from({ length: pieces - 1 }, (_, k) => k + 1))
     }
 
-    // The touched pieces' spheres widened to hold their new blobs, each level's typical size taken again, and the
+    // The touched pieces' spheres widened to hold their new blobs, and their sizes, which levels are offered, and the
     // exact reach worked out again
     const drawn = this.drawnLevels()
     for (const piece of changed) {
       for (let k = 1; k < drawn.length; k++) widenSphere(drawn[k], piece, 0, this.spheres)
     }
-    this.levels.forEach((owned, index) => {
-      if (owned?.blobs) this.diametersExact[index] = false
-    })
-    this.measure(structure, slots)
+    this.measurePieces(changed)
+    this.offer(slots)
     this.reach = spheresReach(this.spheres, pieces, center[0], center[1], center[2])
     this.reaching = this.startReach(center)
     return changed
@@ -609,13 +597,16 @@ export class SplatContent {
 
   // Takes the atoms a later snapshot of the entry shows after the ones it has, with the blobs merged for them, and
   // gives the pieces whose instances that changed, which their pools take again, or null where the blobs don't match
-  // the atoms. The bounds' centre is the one the reach is measured from, and the pools' slots decide what's offered
+  // the atoms. The bounds' centre is the one the reach is measured from, and the pools' slots decide what's offered.
+  // The atoms given are all those their choice shows unless said otherwise, as a build stepped through a giant takes
+  // them a stretch at a time, each ending where a residue does, the blobs merged for all of them closing as it goes
   grow(
     structure: Structure,
     shown: ShownAtoms,
     merged: MergedLevels | null,
     center: [number, number, number],
     slots: (level: Level) => number,
+    complete = true,
   ): number[] | null {
     const from = this.shown.count
     const to = shown.count
@@ -625,6 +616,8 @@ export class SplatContent {
     const expected = structure.arrival?.expectedAtoms ?? structure.atoms.count
     const { element, residue } = structure.atoms
     const { radii, shape } = this
+    // An element a later batch brings first takes its radius, as the structure's elements gain it
+    for (let symbol = radii.length; symbol < structure.elements.length; symbol++) radii.push(vdwRadius(structure.elements[symbol]))
 
     this.weights = roomFor(this.weights, to, (length) => new Float32Array(grownLength(length, expected, this.weights.length)))
     this.atomPaint = roomFor(this.atomPaint, to * paintSize, (length) =>
@@ -711,14 +704,14 @@ export class SplatContent {
     // The blobs' places come from the loader, and each blob's covariance is its members' scatter about it plus the
     // weighted mean of their own covariances
     if (residueGroups && residues?.blobs && merged) {
-      if (residueBlob !== merged.residues.count) return this.mismatch('residues', merged.residues.count, residueBlob)
-      residueGroups.count = merged.residues.count
+      if (complete && residueBlob !== merged.residues.count) return this.mismatch('residues', merged.residues.count, residueBlob)
+      residueGroups.count = residueBlob
       residues.blobs.centers = merged.residues.centers
       const { scatters } = merged.residues
       const covariances = roomFor(residues.blobs.covariances, residueGroups.count * covarianceSize, (length) =>
         new Float32Array(grownLength(length, Math.ceil(expectedOf(structure, residueGroups.count) * arrivingMargin) * covarianceSize, 0)),
       )
-      for (let at = 0; at < newResidues; at++) {
+      for (let at = 0; at < residueBlob - firstResidueBlob; at++) {
         const blob = firstResidueBlob + at
         for (let k = 0; k < covarianceSize; k++) {
           const place = blob * covarianceSize + k
@@ -749,7 +742,7 @@ export class SplatContent {
       }
     }
     if (chainGroups && chains?.blobs && merged) {
-      if (chainGroups.count !== merged.chains.count) return this.mismatch('chains', merged.chains.count, chainGroups.count)
+      if (complete && chainGroups.count !== merged.chains.count) return this.mismatch('chains', merged.chains.count, chainGroups.count)
       chains.blobs.centers = merged.chains.centers
       const { scatters } = merged.chains
       const covariances = new Float32Array(chainGroups.count * covarianceSize)
@@ -809,41 +802,97 @@ export class SplatContent {
     }
     if (this.walk.pieces.length !== pieces) this.walk = new PieceWalk(pieces)
 
-    this.measure(structure, slots)
+    this.measurePieces(changed)
+    this.offer(slots)
     // How far the levels reach from the centre, from the spheres while the entry arrives and exactly once it has
     this.reach = spheresReach(this.spheres, pieces, center[0], center[1], center[2])
     this.reaching = structure.whole ? this.startReach(center) : null
     return changed
   }
 
-  // Each level's typical size and whether it's offered, as its instances so far stand to its pool's slots. While the
-  // entry arrives a level's typical size is the median of a small sample of its instances, evenly spaced among them,
-  // taken again as they grow; once it has all arrived, of a larger one, which is every instance of an example's level
-  measure(structure: Structure, slots: (level: Level) => number) {
+  // Which levels are offered, as their instances so far stand to their pools' slots
+  offer(slots: (level: Level) => number) {
     this.levels.forEach((owned, index) => {
       if (!owned) return
       const count = owned.blobs ? owned.blobs.grouping.count : this.shown.count
       owned.offered = count <= slots(levels[index])
       this.offered[index] = owned.offered
-      if (this.detail !== 'auto' || (structure.whole && this.diametersExact[index])) return
-      const grown = count >= this.diametersAt[index] * arrivingGrowth || levels[index] === 'chains'
-      if (!structure.whole && !grown) return
-      const stride = Math.max(1, Math.ceil(count / (structure.whole ? wholeSample : arrivingSample)))
-      const diameters = new Float64Array(Math.ceil(count / stride))
-      if (owned.blobs) {
-        const { covariances } = owned.blobs
-        for (let k = 0; k < diameters.length; k++) diameters[k] = drawnDiameter(covariances, k * stride * covarianceSize, surfaceDeviations)
-      } else if (owned.offered) {
-        // The atoms' shapes aren't kept, so each atom sampled is worked out as it's taken
-        for (let k = 0; k < diameters.length; k++) {
-          writeAtomShape(atomShape, 0, structure, this.shown.rows[k * stride], this.radii, this.shape)
-          diameters[k] = drawnDiameter(atomShape, 0, surfaceDeviations)
-        }
-      } else return
-      this.diametersAt[index] = count
-      this.diameters[index] = medianOf(diameters)
-      this.diametersExact[index] = structure.whole
     })
+  }
+
+  // How many instances a level has
+  countAt(level: number) {
+    const owned = this.levels[level]
+    if (!owned) return 0
+    return owned.blobs ? owned.blobs.grouping.count : this.shown.count
+  }
+
+  // Under auto, the sizes and summed variances of the pieces given: the atoms' from a sample of each piece's atoms,
+  // evenly spaced, as their shapes aren't kept, and each merged level's from its blobs, all of them for the variances
+  // and a sample for the size. A piece's residues are taken as no smaller than its atoms, and its atoms' size stands in
+  // for its residues' where none are built
+  private measurePieces(pieces: readonly number[]) {
+    if (this.detail !== 'auto') return
+    const count = pieceCount(this.structure)
+    this.pieceSizes = roomFor(this.pieceSizes, count * 2, (length) => new Float64Array(Math.max(length, this.pieceSizes.length * 2)))
+    this.pieceVariances = roomFor(this.pieceVariances, count * levels.length, (length) =>
+      new Float64Array(Math.max(length, this.pieceVariances.length * 2)),
+    )
+    const { structure, shown, radii, shape, pieceSizes, pieceVariances } = this
+    const sample = new Float64Array(pieceSample)
+    // The instances at a level a piece owns, as one list through its stretches, by their places in it
+    const instanceAt = (spans: PieceSpans, piece: number, place: number) => {
+      for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
+        const length = spans.end[s] - spans.start[s]
+        if (place < length) return spans.start[s] + place
+        place -= length
+      }
+      return -1
+    }
+    const median = (taken: number) => {
+      const sorted = sample.subarray(0, taken).sort()
+      return taken % 2 === 1 ? sorted[taken >> 1] : (sorted[(taken >> 1) - 1] + sorted[taken >> 1]) / 2
+    }
+    for (const piece of pieces) {
+      const at = piece * levels.length
+      pieceVariances.fill(0, at, at + levels.length)
+      const owned = this.atoms.sizes[piece] ?? 0
+      const taken = Math.min(owned, pieceSample)
+      let summed = 0
+      for (let k = 0; k < taken; k++) {
+        const i = instanceAt(this.atoms, piece, Math.floor(((k + 0.5) * owned) / taken))
+        writeAtomShape(atomShape, 0, structure, shown.rows[i], radii, shape)
+        const variance = (atomShape[0] + atomShape[3] + atomShape[5]) / 3
+        summed += variance
+        sample[k] = drawnDiameter(atomShape, 0, surfaceDeviations)
+      }
+      pieceVariances[at] = taken > 0 ? (summed / taken) * owned : 0
+      const atomSize = taken > 0 ? median(taken) : 0
+      pieceSizes[piece * 2] = atomSize
+      pieceSizes[piece * 2 + 1] = atomSize
+      for (let level = 1; level < levels.length; level++) {
+        const merged = this.levels[level]
+        if (!merged?.blobs) continue
+        const { spans } = merged
+        const { covariances } = merged.blobs
+        let variance = 0
+        for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
+          for (let i = spans.start[s]; i < spans.end[s]; i++) {
+            const c = i * covarianceSize
+            variance += (covariances[c] + covariances[c + 3] + covariances[c + 5]) / 3
+          }
+        }
+        pieceVariances[at + level] = variance
+        if (levels[level] !== 'residues') continue
+        const blobs = spans.sizes[piece] ?? 0
+        const sampled = Math.min(blobs, pieceSample)
+        for (let k = 0; k < sampled; k++) {
+          const i = instanceAt(spans, piece, Math.floor(((k + 0.5) * blobs) / sampled))
+          sample[k] = drawnDiameter(covariances, i * covarianceSize, surfaceDeviations)
+        }
+        if (sampled > 0) pieceSizes[piece * 2 + 1] = Math.max(median(sampled), atomSize)
+      }
+    }
   }
 
   // Works on the exact reach for a step, and gives it once it's found, or null while there's more to do

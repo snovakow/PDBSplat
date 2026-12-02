@@ -11,7 +11,7 @@ import { createPool } from '../src/viewer/ellipsoidGeometry.ts'
 import { levels } from '../src/viewer/levels.ts'
 import { pieceCount, PieceTable, planesSize } from '../src/viewer/pieces.ts'
 import { poolSize, SplatContent } from '../src/viewer/splatContent.ts'
-import { drawLevel, showNothing, type Frames, type Stage } from '../src/viewer/splatStage.ts'
+import { drawPieces, showNothing, startFrames, type Frames, type Stage, type View } from '../src/viewer/splatStage.ts'
 
 // What the splats are drawn from as the shown atoms change: an entry drawn, then shown with no atoms at all, then shown
 // again
@@ -74,15 +74,22 @@ function contentOf(structure: Structure, waters: boolean) {
   return { shown, content }
 }
 
-// What a frame draws of every level, with the whole entry in view: each pool's instances
+// What a frame draws of every level, with the whole entry in view and near enough for its atoms: each pool's instances.
+// Planes of nought hold every sphere within them
+const near: View = {
+  planes: new Float64Array(planesSize),
+  widened: new Float64Array(planesSize),
+  eye: new Float64Array([0, 0, -100]),
+  forward: new Float64Array([0, 0, 1]),
+  height: 1e6,
+  fov: 50,
+  budget: Infinity,
+  layered: true,
+}
 function drawn(stage: Stage, content: SplatContent | null, state: Frames) {
-  // Planes of nought hold every sphere within them
-  const planes = new Float64Array(planesSize)
-  return levels.map((_, level) => {
-    // The frames draw nothing while there's no content, as they do while no atoms are shown
-    if (content) drawLevel(stage, content, level, state, planes)
-    return stage.pools[level]?.geometry.instanceCount ?? 0
-  })
+  // The frames draw nothing while there's no content, as they do while no atoms are shown
+  if (content) drawPieces(stage, content, state, near)
+  return levels.map((_, level) => stage.pools[level]?.geometry.instanceCount ?? 0)
 }
 
 void test('an entry whose shown atoms fall to none draws nothing, until atoms are shown again', () => {
@@ -94,7 +101,7 @@ void test('an entry whose shown atoms fall to none draws nothing, until atoms ar
     filledFrom: levels.map(() => null),
     table,
   }
-  const state: Frames = { level: 0, grown: 1, frame: 0, stale: true, planes: new Float64Array(planesSize) }
+  const state = startFrames()
 
   // With Waters on, the atoms level draws every water
   const shownWaters = contentOf(structure, true)

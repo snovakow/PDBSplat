@@ -12,12 +12,24 @@ import { drawsLevel, ellipsoidVertex, readPieceTable } from './ellipsoid.ts'
 import { createPool, type Pool } from './ellipsoidGeometry.ts'
 import type { AtomShape } from './ellipsoids.ts'
 import { pickedKey } from './focus.ts'
-import { levelDrawn, levels, pixelsPerUnit, type Level } from './levels.ts'
+import { levels, quadBudgets, type Level } from './levels.ts'
 import { setDrawnReach } from './nearPlane.ts'
-import { grownTexel, pieceCount, PieceTable, planesSize, sidePlanes, viewMargin } from './pieces.ts'
+import { pieceCount, PieceTable, planesSize, sidePlanes, viewMargin } from './pieces.ts'
 import { layerNodes, softColor, type Layer } from './shading.ts'
 import { buildsMerged, builtLevels, fittingLevels, poolSize, SplatContent } from './splatContent.ts'
-import { drawLevel, paintStepOf, replaceContent, resizePools, showNothing, type Frames, type Stage } from './splatStage.ts'
+import {
+  ContentBuild,
+  drawPieces,
+  paintStepOf,
+  replaceContent,
+  resizePools,
+  showNothing,
+  startFrames,
+  steppedAtoms,
+  type Frames,
+  type Stage,
+  type View,
+} from './splatStage.ts'
 import { compositeOf, hasGhosts, hasSolids, isBackShell } from './styles.ts'
 
 // The see-through layers' places in the draw, each ahead of the colour's at three's default of 0: the back shell's
@@ -28,9 +40,9 @@ const layerOrder: Record<Layer, number> = { backDepth: -3, back: -2, ghostDepth:
 interface Props {
   // The structure's object, which the meshes are children of
   structureObject: Object3D
-  // How far a fixed Detail's level is drawn grown out of the level coarser, from 0, where it draws that level's
-  // picture, to 1, or null where it's drawn wholly grown
-  morph: number | null
+  // How many times the budgets of quad pixels measured for a frame the pieces drawn under auto may cost, or Infinity
+  // for no budget
+  budgetScale: number
 }
 
 // Gives the piece table and the pools room for an entry's pieces as its chains arrive. A larger table takes the
@@ -45,25 +57,32 @@ function roomForPieces(stage: Stage, count: number) {
   for (const pool of stage.pools) pool?.reservePieces(stage.table.capacity)
 }
 
-// The way the camera looks, which the structure's depth is measured along
-const forward = new Vector3()
-// The matrix from the structure's own space into clip space, and the view's planes in the structure's space
+// The matrix from the structure's own space into clip space, the one from the scene into the structure's space, and
+// the camera's place and the way it looks in the scene
 const clip = new Matrix4()
-const planes = new Float64Array(planesSize)
-
-// The level drawn for the whole structure: under auto the one whose ellipsoids are still a few pixels across at the
-// view depth of the structure's centre, which sits at the origin, as the camera orbits, zooms or pans; with the centre
-// at or behind the camera its depth sets no scale, and the finest stands
-function drawnLevelOf(content: SplatContent, camera: PerspectiveCamera, viewportHeight: number) {
-  const centreDepth = -camera.position.dot(forward.set(0, 0, -1).applyQuaternion(camera.quaternion))
-  const pixels = centreDepth > 0 ? pixelsPerUnit(viewportHeight, camera.fov, centreDepth) : Infinity
-  return levelDrawn(content.detail, content.offered, content.diameters, pixels)
+const toStructure = new Matrix4()
+const eye = new Vector3()
+const forward = new Vector3()
+// The view each frame is drawn from, in the structure's own space
+const view: View = {
+  planes: new Float64Array(planesSize),
+  widened: new Float64Array(planesSize),
+  eye: new Float64Array(3),
+  forward: new Float64Array(3),
+  height: 0,
+  fov: 0,
+  budget: Infinity,
+  layered: true,
 }
 
-// Shows one level's meshes, by its place among the levels, and hides the rest
-function showLevel(meshes: readonly Object3D[][], level: number) {
+// How much of a frame a build under way takes, in milliseconds: enough that a giant's is done in seconds, and little
+// enough that the view still turns at about ten frames a second meanwhile on a 2014 Mac mini
+const buildSlice = 60
+
+// Shows the meshes of each level that draws any piece, by its place among the levels, and hides the rest
+function showLevels(meshes: readonly Object3D[][], drawn: readonly number[]) {
   for (let index = 0; index < meshes.length; index++) {
-    for (const mesh of meshes[index]) mesh.visible = index === level
+    for (const mesh of meshes[index]) mesh.visible = drawn[index] > 0
   }
 }
 
@@ -79,19 +98,17 @@ function showLevel(meshes: readonly Object3D[][], level: number) {
 // new choice of atoms is drawn once it has merged them again, what's drawn standing until then; each blob's own
 // spread is added here from its atoms' shapes, so that a new shape needs no merge. With no atoms shown nothing is
 // drawn. Nothing is ever sorted: the spheres are told apart by their surfaces' depths, and the soft splats are summed
-// or glow, in an order that doesn't matter. Each instance grows out of its parent one level coarser, by how far its
-// piece has grown, which is wholly but under a fixed Detail drawn part grown as the page asks
-export function ProteinSplats({ structureObject, morph }: Props) {
+// or glow, in an order that doesn't matter. Under auto each piece is drawn at a detail of its own, which follows the
+// size of its blobs at its own distance, each instance grown out of its parent one level coarser as far as the
+// piece's detail has grown, under a threshold that keeps what's drawn within a budget; a fixed Detail draws its level
+// whole for every piece
+export function ProteinSplats({ structureObject, budgetScale }: Props) {
   // The entry's bounds, as far as it has arrived
   const bounds = useBounds()
   const scale = useStore((s) => s.options.scale)
   const thermal = useStore((s) => s.options.thermal)
   const ellipsoids = useStore((s) => s.options.ellipsoids)
   const detail = useStore((s) => s.options.detail)
-  // How far the level drawn has grown out of the one coarser, and whether that's short of wholly, when the coarser
-  // level's blobs are built for it to grow out of
-  const grown = detail !== 'auto' && morph !== null ? morph : grownTexel
-  const morphing = grown < grownTexel
   // How the splats are laid over one another, and, while they're layered, which layers there are to draw
   const composite = useStore((s) => compositeOf(s.options))
   const solids = useStore((s) => hasSolids(s.options))
@@ -103,7 +120,7 @@ export function ProteinSplats({ structureObject, morph }: Props) {
   const shownNow = useStore(shownAtoms)
   const choice = useStore(useShallow(shownChoice))
   const merged = useStore((s) => s.merged)
-  const drawsMerged = buildsMerged(detail, structure, morphing)
+  const drawsMerged = buildsMerged(detail, structure)
   // The atoms drawn: those shown, or where a merged level is built, those the loader's latest merge was made for while
   // the merge for the choice shown is on its way, so that what's drawn moves on with each merge that lands, however
   // long each takes, as the models playing ask
@@ -150,9 +167,11 @@ export function ProteinSplats({ structureObject, morph }: Props) {
   const fitting = fittingLevels(shown.count, merged, structure)
   const stage = useRef<Stage | null>(null)
   const content = useRef<SplatContent | null>(null)
+  // A giant's next content, built in steps while the one before it is drawn
+  const build = useRef<ContentBuild | null>(null)
   // The meshes of each level
   const meshes = useRef<Mesh<Pool['geometry'], NodeMaterial>[][]>([])
-  const frames = useRef<Frames>({ level: -1, grown: grownTexel, frame: 0, stale: true, planes: new Float64Array(planesSize) })
+  const frames = useRef<Frames>(startFrames())
   // The inputs the paint stands on, which the frames paint on from while a step is still to do
   const painting = useRef<TablePaint | null>(null)
 
@@ -196,14 +215,17 @@ export function ProteinSplats({ structureObject, morph }: Props) {
   }, [needsMerge, choice, layers])
 
   // What the atoms drawn are drawn as, grown by what each batch of an arriving entry adds, or made afresh for another
-  // entry, choice of atoms, merge, shape, Detail or morph. The pools take it as the frames fill them, and the pieces a
+  // entry, choice of atoms, merge, shape or Detail. The pools take it as the frames fill them, and the pieces a
   // batch changed are taken out of them to be filled again. Where the merged levels' blobs are of another choice of
   // atoms, what's drawn stands until the loader's merge for this one lands. Blobs merged again for new layers are taken
   // in place, and content made afresh for the same atoms, as for another Detail, takes the paint the content before it
-  // had, so that nothing drawn waits for a repaint
+  // had, so that nothing drawn waits for a repaint. A whole entry of more atoms than a moment's work is made afresh in
+  // the frames that follow instead, a step at a time and painted through, what's drawn standing until it's ready
   useEffect(() => {
     const entry = stage.current
     if (!entry) return
+    // A build under way is of inputs that no longer stand
+    build.current = null
     if (shown.count === 0) {
       showNothing(entry, content)
       return
@@ -217,16 +239,22 @@ export function ProteinSplats({ structureObject, morph }: Props) {
     const previous = content.current
     let current = previous
     let changed: number[] | null
-    if (current && places && current.relayers(structure, shown, drawnChoice, detail, shape, places, structureObject, morphing)) {
+    const stepped = structure.whole && shown.count > steppedAtoms
+    const made = () => {
+      const radii = vdwRadii(structure.elements)
+      return new SplatContent(structure, shown, drawnChoice, detail, shape, radii, structureObject, () => () => undefined)
+    }
+    if (current && places && !stepped && current.relayers(structure, shown, drawnChoice, detail, shape, places, structureObject)) {
       // Blobs merged again for new layers are taken in place, the chains they touch worked out again
       changed = current.relayer(places, centreNow(), slots)
+    } else if (current?.growsInto(structure, drawnChoice, detail, shape, places, structureObject)) {
+      changed = current.grow(structure, shown, places, centreNow(), slots)
+    } else if (stepped) {
+      build.current = new ContentBuild(made(), structure, shown, places, centreNow(), slots)
+      return
     } else {
-      if (!current?.growsInto(structure, drawnChoice, detail, shape, places, structureObject, morphing)) {
-        const { registerPick } = useStore.getState()
-        const radii = vdwRadii(structure.elements)
-        current = new SplatContent(structure, shown, drawnChoice, detail, shape, radii, structureObject, registerPick, morphing)
-        replaceContent(content, current)
-      }
+      current = made()
+      replaceContent(content, current)
       changed = current.grow(structure, shown, places, centreNow(), slots)
     }
     if (!changed) {
@@ -241,24 +269,32 @@ export function ProteinSplats({ structureObject, morph }: Props) {
     paintNow(current, entry)
     setDrawnReach(current.reachOnward() ?? current.reach)
     frames.current.stale = true
-  }, [structureObject, structure, shown, drawnChoice, drawsMerged, merged, scale, thermal, ellipsoids, detail, morphing])
+  }, [structureObject, structure, shown, drawnChoice, drawsMerged, merged, scale, thermal, ellipsoids, detail])
 
-  // What's drawn goes with the component
-  useEffect(() => () => replaceContent(content, null), [])
+  // What's drawn goes with the component. The pointer's ray is tested against whatever content is drawn
+  useEffect(() => {
+    const unregister = useStore.getState().registerPick((raycaster, hit) => content.current?.pickTest(raycaster, hit))
+    return () => {
+      unregister()
+      replaceContent(content, null)
+      build.current = null
+    }
+  }, [])
 
-  // The meshes on the pools of the levels Detail builds whose instances fit: one for each layer while the splats are
-  // layered, and otherwise one of soft splats that's summed or glows. Every mesh of a level draws the same instances,
-  // and none is culled by the quad's own bounds, which say nothing of where its instances are. They start hidden, and
-  // the frames show the level drawn
+  // The meshes on the pools of the levels Detail builds: under auto every level, each pool holding as many of its
+  // instances as it can, and under a fixed Detail the levels whose instances all fit. One mesh for each layer while the
+  // splats are layered, and otherwise one of soft splats that's summed or glows. Every mesh of a level draws the same
+  // instances, and none is culled by the quad's own bounds, which say nothing of where its instances are. They start
+  // hidden, and the frames show the levels that draw any piece
   useEffect(() => {
     const entry = stage.current
     if (entry?.entry !== entryOf) return undefined
     const layered = composite === 'layered'
     const latest = structureNow()
-    const built = builtLevels(detail, latest, morphing)
+    const built = builtLevels(detail, latest)
     const made = levels.map((level, index) => {
       const levelMeshes: Mesh<Pool['geometry'], NodeMaterial>[] = []
-      if (!built.includes(level) || fitting[index] !== '1') return levelMeshes
+      if (!built.includes(level) || (detail !== 'auto' && fitting[index] !== '1')) return levelMeshes
       const pool = (entry.pools[index] ??= createPool(poolSize(latest, level, mergedNow()), entry.table.capacity))
       const add = () => {
         const material = new NodeMaterial()
@@ -317,7 +353,7 @@ export function ProteinSplats({ structureObject, morph }: Props) {
       return levelMeshes
     })
     meshes.current = made
-    frames.current.level = -1
+    frames.current.stale = true
     return () => {
       for (const levelMeshes of made) {
         for (const mesh of levelMeshes) {
@@ -327,7 +363,7 @@ export function ProteinSplats({ structureObject, morph }: Props) {
       }
       meshes.current = []
     }
-  }, [structureObject, entryOf, detail, morphing, composite, solids, ghosts, backShell, fitting])
+  }, [structureObject, entryOf, detail, composite, solids, ghosts, backShell, fitting])
 
   // A new colouring, Burial, Focus, Fade or pick repaints the ellipsoids, in place, a step now and the rest in the
   // frames that follow
@@ -337,28 +373,46 @@ export function ProteinSplats({ structureObject, morph }: Props) {
   }, [paint])
 
   // Each frame, after the controls have moved the camera and before the render, so that every pass of the frame draws
-  // the same instances: a step of a paint or of the exact reach still to do; the level to draw, shown and the rest
-  // hidden, and, where the view or what's drawn has changed, the pieces whose spheres lie in view or within a margin
-  // of it tested again; then whatever was written since the last frame, a fill or a repaint, is sent
+  // the same instances: a step of a paint or of the exact reach still to do; then, where the view or what's drawn has
+  // changed, every piece placed again from the view in the structure's own space, each drawn at its level, and the
+  // meshes of the levels that draw any piece shown; then whatever was written since the last frame, a fill or a
+  // repaint, is sent
   useFrame(({ camera, size }) => {
     const entry = stage.current
+    // A build under way takes a slice of the frame, and takes the place of what's drawn once it's done
+    const pending = build.current
+    if (entry && pending) {
+      const result = pending.step(performance.now() + buildSlice, painting.current)
+      if (result !== 'going') build.current = null
+      if (result === 'done') {
+        replaceContent(content, pending.content)
+        roomForPieces(entry, pieceCount(pending.content.structure))
+        setDrawnReach(pending.content.reachOnward() ?? pending.content.reach)
+        frames.current.stale = true
+      }
+    }
     const current = content.current
     if (!entry || !current || !(camera instanceof PerspectiveCamera)) return
     const inputs = painting.current
     if (inputs && !current.paintedFrom(inputs)) paintStepOf(current, entry, inputs)
     const reach = current.reachOnward()
     if (reach !== null) setDrawnReach(reach)
-    const state = frames.current
-    const level = drawnLevelOf(current, camera, size.height)
-    if (level !== state.level) {
-      showLevel(meshes.current, level)
-      state.level = level
-      state.stale = true
-    }
     camera.updateMatrixWorld()
     clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(structureObject.matrixWorld)
-    sidePlanes(clip.elements, viewMargin, planes)
-    drawLevel(entry, current, level, state, planes, grown)
+    sidePlanes(clip.elements, 0, view.planes)
+    sidePlanes(clip.elements, viewMargin, view.widened)
+    toStructure.copy(structureObject.matrixWorld).invert()
+    eye.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(toStructure)
+    camera.getWorldDirection(forward).transformDirection(toStructure)
+    eye.toArray(view.eye)
+    forward.toArray(view.forward)
+    view.height = size.height
+    view.fov = camera.fov
+    view.layered = composite === 'layered'
+    view.budget = budgetScale * (view.layered ? quadBudgets.layered : quadBudgets.soft)
+    const state = frames.current
+    drawPieces(entry, current, state, view)
+    showLevels(meshes.current, state.drawn)
   })
 
   return null

@@ -5,8 +5,8 @@ import { hiddenLayer, mergeLevels, partLayer, remergeChanged, wholeLayer } from 
 import { chainOf, selectAtoms, StructureBuilder, type AtomRecord, type ShownChoice } from '../src/pdb/structure.ts'
 import { writeRound } from '../src/viewer/ellipsoidGeometry.ts'
 import {
+  fixedLevel,
   groupBy,
-  levelDrawn,
   levelGroups,
   levelPixels,
   levels,
@@ -16,7 +16,8 @@ import {
   typicalDiameter,
 } from '../src/viewer/levels.ts'
 
-// The levels of detail: the moment-matched merge of Gaussians into groups, the typical drawn diameter and the switch rule
+// The levels of detail: the moment-matched merge of Gaussians into groups, the typical drawn diameter, and the level a
+// fixed Detail draws
 
 // An ellipsoid is drawn out to two standard deviations
 const cutoff = 2
@@ -218,25 +219,6 @@ void test('the typical diameter found by histograms is the sorted median exactly
   }
 })
 
-void test('the switch rule picks the finest level still a few pixels across, or the coarsest where none is', () => {
-  assert.equal(levelPixels, 4)
-  assert.deepEqual(levels, ['atoms', 'residues', 'chains'])
-  // Diameters in ångströms, finest first, as a protein's might be, with every level offered
-  const diameters = [3.4, 8, 40]
-  const all = [true, true, true]
-  // The atoms just reach the threshold, and just fall short of it
-  assert.equal(levelDrawn('auto', all, diameters, levelPixels / 3.4), 0)
-  assert.equal(levelDrawn('auto', all, diameters, levelPixels / 3.4 - 1e-9), 1)
-  assert.equal(levelDrawn('auto', all, diameters, levelPixels / 8), 1)
-  assert.equal(levelDrawn('auto', all, diameters, levelPixels / 8 - 1e-9), 2)
-  assert.equal(levelDrawn('auto', all, diameters, levelPixels / 40), 2)
-  // Nothing reaches it, so the coarsest is drawn
-  assert.equal(levelDrawn('auto', all, diameters, levelPixels / 40 - 1e-9), 2)
-  assert.equal(levelDrawn('auto', all, diameters, 0), 2)
-  // With the camera at the structure's centre, the finest
-  assert.equal(levelDrawn('auto', all, diameters, Infinity), 0)
-})
-
 void test('the pixels per unit follow the viewport height, the field of view and the depth', () => {
   // At a depth where the view spans twice the depth, a 90° field of view, a unit is a pixel on a two-pixel-tall viewport
   assert.ok(Math.abs(pixelsPerUnit(2, 90, 1) - 1) <= 1e-12)
@@ -248,22 +230,19 @@ void test('the pixels per unit follow the viewport height, the field of view and
   assert.ok(Math.abs(pixelsPerUnit(1426, 50, 47) - expected * 2) <= 1e-12)
 })
 
-void test('the level drawn is the one the switch rule picks, among the levels whose instances fit their pools', () => {
-  const diameters = [3.4, 8, 40]
+void test('a fixed Detail draws its own level, or the finest one past it whose instances fit their pool', () => {
+  assert.equal(levelPixels, 4)
+  assert.deepEqual(levels, ['atoms', 'residues', 'chains'])
   const all = [true, true, true]
-  // A fixed Detail draws its own level
-  assert.equal(levelDrawn('atoms', all, diameters, 0), 0)
-  assert.equal(levelDrawn('residues', all, diameters, 100), 1)
-  assert.equal(levelDrawn('chains', all, diameters, 100), 2)
-  // Atoms too many for their pool give way to residues, under auto and under a fixed Detail alike
-  const noAtoms = [false, true, true]
-  assert.equal(levelDrawn('auto', noAtoms, diameters, 100), 1)
-  assert.equal(levelDrawn('auto', noAtoms, diameters, Infinity), 1)
-  assert.equal(levelDrawn('auto', noAtoms, diameters, levelPixels / 40 - 1e-9), 2)
-  assert.equal(levelDrawn('atoms', noAtoms, diameters, 100), 1)
-  // And with neither fitting, the chains, whose pool holds every one
-  assert.equal(levelDrawn('auto', [false, false, true], diameters, 100), 2)
-  assert.equal(levelDrawn('atoms', [false, false, true], diameters, 100), 2)
+  assert.equal(fixedLevel('atoms', all), 0)
+  assert.equal(fixedLevel('residues', all), 1)
+  assert.equal(fixedLevel('chains', all), 2)
+  // Atoms too many for their pool give way to residues, and with neither fitting, to the chains, whose pool holds every
+  // one
+  assert.equal(fixedLevel('atoms', [false, true, true]), 1)
+  assert.equal(fixedLevel('residues', [false, true, true]), 1)
+  assert.equal(fixedLevel('atoms', [false, false, true]), 2)
+  assert.equal(fixedLevel('residues', [true, false, true]), 2)
 })
 
 // Three chains of residues of several elements, then waters of the first chain in a run of their own, each atom at a

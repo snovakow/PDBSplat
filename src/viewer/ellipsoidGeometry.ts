@@ -201,8 +201,9 @@ export class Pool {
   readonly starts: Float32Array
   readonly paint: Uint8ClampedArray
   readonly pieces: Uint32Array
-  // How many slots from the first are drawn: the end of the last stretch a piece holds
+  // How many slots from the first are drawn: the end of the last stretch a piece holds; and how many the pieces hold
   extent = 0
+  heldTotal = 0
 
   // Each piece's first slot, or -1 while it holds none, how many it holds, and the last frame it was seen in
   private first: Int32Array
@@ -268,6 +269,11 @@ export class Pool {
     this.seen = seen
   }
 
+  // How many pieces it has room for
+  get pieceRoom() {
+    return this.first.length
+  }
+
   // A piece's first slot, or -1 while it holds none
   slotOf(piece: number) {
     return this.first[piece]
@@ -281,6 +287,11 @@ export class Pool {
   // Marks a piece as seen in a frame, which keeps its slots from being taken for another piece in that frame
   see(piece: number, frame: number) {
     this.seen[piece] = frame
+  }
+
+  // The frame a piece was last seen in
+  seenIn(piece: number) {
+    return this.seen[piece]
   }
 
   // Gives a piece a stretch of slots for a number of instances, marked seen in the frame, and returns its first slot,
@@ -300,6 +311,7 @@ export class Pool {
     }
     this.first[piece] = slot
     this.held[piece] = count
+    this.heldTotal += count
     this.seen[piece] = frame
     this.pieces.fill(piece, slot, slot + count)
     this.shapesWritten.add(slot, count)
@@ -320,6 +332,7 @@ export class Pool {
     const slot = this.first[piece]
     if (slot < 0) return
     const end = slot + this.held[piece]
+    this.heldTotal -= this.held[piece]
     this.first[piece] = -1
     this.held[piece] = 0
     this.pieces.fill(noPiece, slot, end)
@@ -340,11 +353,66 @@ export class Pool {
   clear() {
     this.first.fill(-1)
     this.held.fill(0)
+    this.heldTotal = 0
     this.pieces.fill(noPiece, 0, this.extent)
     this.freeStarts.length = 0
     this.freeEnds.length = 0
     this.extent = 0
     this.geometry.instanceCount = 0
+  }
+
+  // Takes out the pieces not seen since a frame, the one seen longest ago first, until those left hold no more than a
+  // count of slots between them, so that what a pool keeps of pieces drawn elsewhere, which its draws still pass over,
+  // stays within bounds. It lists them only where some must go, as every frame that places the pieces asks it
+  evict(since: number, kept: number) {
+    let unseen = 0
+    for (let piece = 0; piece < this.first.length; piece++) {
+      if (this.first[piece] >= 0 && this.seen[piece] < since) unseen += this.held[piece]
+    }
+    if (unseen <= kept) return
+    const old: number[] = []
+    for (let piece = 0; piece < this.first.length; piece++) {
+      if (this.first[piece] >= 0 && this.seen[piece] < since) old.push(piece)
+    }
+    old.sort((a, b) => this.seen[a] - this.seen[b] || a - b)
+    for (const piece of old) {
+      if (unseen <= kept) break
+      unseen -= this.held[piece]
+      this.hide(piece)
+    }
+  }
+
+  // Moves each piece's stretch down to the first slot free below it, in the order they lie in, so that the slots drawn
+  // end where the last piece's do and none between is free, each stretch moved written to be sent again
+  compact() {
+    if (this.freeStarts.length === 0) return
+    let write = 0
+    let free = 0
+    for (let slot = 0; slot < this.extent; ) {
+      if (free < this.freeStarts.length && this.freeStarts[free] === slot) {
+        slot = this.freeEnds[free++]
+        continue
+      }
+      const piece = this.pieces[slot] & pieceBits
+      const count = this.held[piece]
+      if (slot > write) {
+        this.shapes.copyWithin(write * shapeSize, slot * shapeSize, (slot + count) * shapeSize)
+        this.starts.copyWithin(write * shapeSize, slot * shapeSize, (slot + count) * shapeSize)
+        this.paint.copyWithin(write * slotPaintSize, slot * slotPaintSize, (slot + count) * slotPaintSize)
+        this.pieces.copyWithin(write, slot, slot + count)
+        this.first[piece] = write
+        this.shapesWritten.add(write, count)
+        this.startsWritten.add(write, count)
+        this.paintWritten.add(write, count)
+        this.piecesWritten.add(write, count)
+      }
+      write += count
+      slot += count
+    }
+    this.freeStarts.length = 0
+    this.freeEnds.length = 0
+    this.extent = write
+    this.geometry.instanceCount = write
   }
 
   // Has the GPU's copies take what was written since the last time, by the ranges written

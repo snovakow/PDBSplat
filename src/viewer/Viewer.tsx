@@ -17,11 +17,12 @@ import { Spin } from './Spin.tsx'
 import { isOpaque, isWeighted, styleOf } from './styles.ts'
 
 interface Props {
-  // How far a fixed Detail's level is drawn grown out of the level coarser, or null for wholly
-  morph: number | null
+  // How many times the budgets of quad pixels measured for a frame the splats drawn under auto may cost, or Infinity
+  // for no budget
+  budgetScale: number
 }
 
-export function Viewer({ morph }: Props) {
+export function Viewer({ budgetScale }: Props) {
   const get = useThree((s) => s.get)
   const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null)
   // The structure's object, which every style's meshes are children of, in the scene while the viewer is, and placed
@@ -52,7 +53,7 @@ export function Viewer({ morph }: Props) {
       <Picking structureObject={structureObject} />
       <ShadingUniforms />
       {style.kind === 'splats' ? (
-        <ProteinSplats structureObject={structureObject} morph={morph} />
+        <ProteinSplats structureObject={structureObject} budgetScale={budgetScale} />
       ) : style.kind === 'surface' ? (
         <ProteinSurface structureObject={structureObject} />
       ) : (

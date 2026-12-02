@@ -17,8 +17,9 @@ export type Focus = 'all' | 'ligands' | 'backbone' | 'residue' | 'chain'
 // so dense parts glow. Neither depends on the order the splats are drawn in, so nothing flips as the view turns
 export type Blend = 'normal' | 'glow'
 
-// Which level of detail the splat styles draw: the atoms, one Gaussian per residue or per chain, or whichever is still
-// a few pixels across at the view's distance
+// Which level of detail the splat styles draw: the atoms, one Gaussian per residue or per chain for the whole structure,
+// or each chain of it at a detail of its own, its residues growing out of its blob and its atoms out of its residues as
+// they come to a few pixels across at its own distance, within what a frame may draw
 export type Detail = 'auto' | 'atoms' | 'residues' | 'chains'
 
 // Which of an entry's models are shown: the first, every one at once, or each in turn
@@ -194,8 +195,8 @@ export const viewOptions = {
     choices: { normal: 'normal', glow: 'glow' },
     shownFor: soft,
   }),
-  // The atoms merged into one blob per residue or per chain, or the atoms themselves, or whichever is still a few
-  // pixels across as the view zooms, which the surface leaves out
+  // The atoms merged into one blob per residue or per chain, or the atoms themselves, for every chain, or each chain
+  // grown as fine as its size at its own distance and the frame's budget allow, which the surface leaves out
   detail: choice<Detail>({
     folder: 'Look',
     label: 'Detail',

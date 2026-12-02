@@ -9,9 +9,10 @@ import { Viewer } from './viewer/Viewer.tsx'
 const parameters = new URLSearchParams(window.location.search)
 // ?webgl in the page URL starts with the panel's Use WebGL 2 on
 const webglRequested = parameters.has('webgl')
-// ?morph=<t> draws a fixed Detail's level grown only that far out of the level coarser, from 0 to 1
-const morphParameter = parameters.get('morph')
-const morph = morphParameter !== null && Number.isFinite(Number(morphParameter)) ? Math.min(Math.max(Number(morphParameter), 0), 1) : null
+// ?budget=<n> in the page URL gives the splats drawn under auto n times the budgets of quad pixels measured for a frame,
+// for a faster or slower GPU, and ?budget=Infinity no budget at all
+const budgetParameter = Number(parameters.get('budget') ?? 1)
+const budgetScale = budgetParameter > 0 ? budgetParameter : 1
 
 // Structures are measured in ångströms and span tens to hundreds of them
 const camera = { fov: 50, near: 0.1, far: 5000, position: [0, 0, 60] as const }
@@ -34,7 +35,7 @@ function App() {
   return (
     <>
       <Canvas key={forceWebGL ? 'webgl' : 'webgpu'} gl={gl} camera={camera} flat>
-        <Viewer morph={morph} />
+        <Viewer budgetScale={budgetScale} />
       </Canvas>
       <AtomLabel />
       <Panel forceWebGL={forceWebGL} setForceWebGL={setForceWebGL} renderer={renderer} />
