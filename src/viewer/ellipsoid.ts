@@ -154,86 +154,89 @@ function cofactorsB(a: Node<'vec3'>, b: Node<'vec3'>) {
 // The vertex stage: the corner of the instance's rectangle, in clip space. The rectangle is the one that holds the
 // ellipsoid's box in the view's axes, each side taken at whichever of the box's nearest and farthest depths carries it
 // further out, so it covers the ellipsoid from any view, and a little more of the screen than it needs. The camera's
-// projection is taken as centred, as a perspective camera's is without a view offset
+// projection is taken as centred, as a perspective camera's is without a view offset. An instance whose piece isn't
+// drawn at its mesh's level is put out of sight before any of that is worked out, as a pool holds many such
 export const ellipsoidVertex = Fn(() => {
-  // How far the instance has grown out of its parent, and its shape and paint that far: the carrier mixed from its
-  // parent to itself, and any other child from tiny inside the parent, with its share of the soft sums rising from
-  // nothing as it grows
+  // How far the instance has grown out of its parent, below 0 where its piece isn't drawn at this level
   const value = pieceValue().toVar()
-  const t = clamp(value, 0, 1).toVar()
-  const carries = pieceWord.shiftRight(uint(carrierBit)).equal(uint(1))
-  // The covariance's own share grows as the square of a size that runs evenly from start to end: the carrier's
-  // parent's share as (1 − t)², and any other child's own as t²
-  const shaped = select(carries, t.mul(float(2).sub(t)), t.mul(t)).toVar()
-  const ownCentre = grown(startCentre, centre, t)
-  const ownA = grown(startShapeA, shapeA, shaped).toVar()
-  const ownB = grown(startShapeB, shapeB, shaped).toVar()
-  shareOf.assign(select(carries, float(1), t))
-
-  // The ellipsoid in scene coordinates: its centre placed by the structure's object, and its shape turned by the
-  // object's rotation, whose columns are where the object takes its own axes
-  const placed = modelWorldMatrix.mul(vec4(ownCentre, 1)).xyz.toVar()
-  const { a: placedA, b: placedB } = turned(
-    ownA,
-    ownB,
-    modelWorldMatrix.mul(vec4(1, 0, 0, 0)).xyz,
-    modelWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz,
-    modelWorldMatrix.mul(vec4(0, 0, 1, 0)).xyz,
-  )
-  const viewCentre = cameraViewMatrix.mul(vec4(placed, 1)).xyz.toVar()
-  const depth = viewCentre.z.negate().toVar()
-
-  // A pixel's width at the centre's depth, from the projection's vertical scale and the height drawn to. The widening
-  // is the same along every axis, so it adds to the covariance's diagonal, whichever way the view faces
-  const focal = cameraProjectionMatrix.mul(vec4(0, 1, 0, 0)).y
-  const pixel = max(depth, cameraNear).mul(2).div(focal.mul(screenSize.y))
-  const widening = pixel.mul(pixel).mul(pixelVariance).toVar()
-  const a = placedA.add(vec3(widening, 0, 0)).toVar()
-  const b = placedB.add(vec3(widening, 0, widening)).toVar()
-  const widenedA = cofactorsA(a, b).toVar()
-  const widenedB = cofactorsB(a, b).toVar()
-  const determinant = dot(a, widenedA)
-  centreOf.assign(placed)
-  inverseA.assign(widenedA.div(determinant))
-  inverseB.assign(widenedB.div(determinant))
-  paintOf.assign(parentPaint.mul(t.oneMinus()).add(paint.mul(t)))
-
-  // A widened Gaussian is dimmed so that it gives off the light it did: by the ratio of the areas the two cover as
-  // seen from the camera. Seen along a direction, a Gaussian's area goes as the root of its cofactors' form on it
-  const towards = normalize(placed.sub(cameraPosition)).toVar()
-  const narrow = dot(towards, times(cofactorsA(placedA, placedB), cofactorsB(placedA, placedB), towards))
-  const wide = dot(towards, times(widenedA, widenedB, towards))
-  dimmingOf.assign(sqrt(max(narrow.div(wide), 0)))
-
-  // How far the ellipsoid reaches from its centre along the view's right, up and back, which are the camera's axes in
-  // scene coordinates
-  const right = cameraWorldMatrix.mul(vec4(1, 0, 0, 0)).xyz
-  const up = cameraWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz
-  const back = cameraWorldMatrix.mul(vec4(0, 0, 1, 0)).xyz
-  const reach = sqrt(vec3(dot(right, times(a, b, right)), dot(up, times(a, b, up)), dot(back, times(a, b, back))))
-    .mul(surfaceDeviations)
-    .toVar()
-  const nearest = max(depth.sub(reach.z), cameraNear).toVar()
-  const farthest = depth.add(reach.z).toVar()
-  const low = viewCentre.xy.sub(reach.xy).toVar()
-  const high = viewCentre.xy.add(reach.xy).toVar()
-  // Each side as its slope from the view's axis. A side on its own side of the axis is carried furthest out at the
-  // nearest depth, and one that has crossed over to the other side at the farthest
-  const lowest = vec2(
-    low.x.div(select(low.x.lessThan(0), nearest, farthest)),
-    low.y.div(select(low.y.lessThan(0), nearest, farthest)),
-  )
-  const highest = vec2(
-    high.x.div(select(high.x.greaterThan(0), nearest, farthest)),
-    high.y.div(select(high.y.greaterThan(0), nearest, farthest)),
-  )
-  // The rectangle is drawn at the centre's depth, which is the depth a Gaussian is tested and weighed at
-  const drawn = max(depth, cameraNear.mul(nearMargin)).toVar()
-  const across = mix(lowest, highest, positionGeometry.xy.mul(0.5).add(0.5)).mul(drawn)
-  const clip = cameraProjectionMatrix.mul(vec4(across, drawn.negate(), 1)).toVar()
   // Wholly nearer than the near plane, or of a piece not drawn at its mesh's level, it's drawn nowhere
-  If(farthest.lessThan(cameraNear).or(value.lessThan(0)), () => {
-    clip.assign(vec4(2, 2, 2, 1))
+  const clip = vec4(2, 2, 2, 1).toVar()
+  If(value.greaterThanEqual(0), () => {
+    // Its shape and paint that far: the carrier mixed from its parent to itself, and any other child from tiny inside
+    // the parent, with its share of the soft sums rising from nothing as it grows
+    const t = clamp(value, 0, 1).toVar()
+    const carries = pieceWord.shiftRight(uint(carrierBit)).equal(uint(1))
+    // The covariance's own share grows as the square of a size that runs evenly from start to end: the carrier's
+    // parent's share as (1 − t)², and any other child's own as t²
+    const shaped = select(carries, t.mul(float(2).sub(t)), t.mul(t)).toVar()
+    const ownCentre = grown(startCentre, centre, t)
+    const ownA = grown(startShapeA, shapeA, shaped).toVar()
+    const ownB = grown(startShapeB, shapeB, shaped).toVar()
+    shareOf.assign(select(carries, float(1), t))
+
+    // The ellipsoid in scene coordinates: its centre placed by the structure's object, and its shape turned by the
+    // object's rotation, whose columns are where the object takes its own axes
+    const placed = modelWorldMatrix.mul(vec4(ownCentre, 1)).xyz.toVar()
+    const { a: placedA, b: placedB } = turned(
+      ownA,
+      ownB,
+      modelWorldMatrix.mul(vec4(1, 0, 0, 0)).xyz,
+      modelWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz,
+      modelWorldMatrix.mul(vec4(0, 0, 1, 0)).xyz,
+    )
+    const viewCentre = cameraViewMatrix.mul(vec4(placed, 1)).xyz.toVar()
+    const depth = viewCentre.z.negate().toVar()
+
+    // A pixel's width at the centre's depth, from the projection's vertical scale and the height drawn to. The widening
+    // is the same along every axis, so it adds to the covariance's diagonal, whichever way the view faces
+    const focal = cameraProjectionMatrix.mul(vec4(0, 1, 0, 0)).y
+    const pixel = max(depth, cameraNear).mul(2).div(focal.mul(screenSize.y))
+    const widening = pixel.mul(pixel).mul(pixelVariance).toVar()
+    const a = placedA.add(vec3(widening, 0, 0)).toVar()
+    const b = placedB.add(vec3(widening, 0, widening)).toVar()
+    const widenedA = cofactorsA(a, b).toVar()
+    const widenedB = cofactorsB(a, b).toVar()
+    const determinant = dot(a, widenedA)
+    centreOf.assign(placed)
+    inverseA.assign(widenedA.div(determinant))
+    inverseB.assign(widenedB.div(determinant))
+    paintOf.assign(parentPaint.mul(t.oneMinus()).add(paint.mul(t)))
+
+    // A widened Gaussian is dimmed so that it gives off the light it did: by the ratio of the areas the two cover as
+    // seen from the camera. Seen along a direction, a Gaussian's area goes as the root of its cofactors' form on it
+    const towards = normalize(placed.sub(cameraPosition)).toVar()
+    const narrow = dot(towards, times(cofactorsA(placedA, placedB), cofactorsB(placedA, placedB), towards))
+    const wide = dot(towards, times(widenedA, widenedB, towards))
+    dimmingOf.assign(sqrt(max(narrow.div(wide), 0)))
+
+    // How far the ellipsoid reaches from its centre along the view's right, up and back, which are the camera's axes
+    // in scene coordinates
+    const right = cameraWorldMatrix.mul(vec4(1, 0, 0, 0)).xyz
+    const up = cameraWorldMatrix.mul(vec4(0, 1, 0, 0)).xyz
+    const back = cameraWorldMatrix.mul(vec4(0, 0, 1, 0)).xyz
+    const reach = sqrt(vec3(dot(right, times(a, b, right)), dot(up, times(a, b, up)), dot(back, times(a, b, back))))
+      .mul(surfaceDeviations)
+      .toVar()
+    const nearest = max(depth.sub(reach.z), cameraNear).toVar()
+    const farthest = depth.add(reach.z).toVar()
+    const low = viewCentre.xy.sub(reach.xy).toVar()
+    const high = viewCentre.xy.add(reach.xy).toVar()
+    // Each side as its slope from the view's axis. A side on its own side of the axis is carried furthest out at the
+    // nearest depth, and one that has crossed over to the other side at the farthest
+    const lowest = vec2(
+      low.x.div(select(low.x.lessThan(0), nearest, farthest)),
+      low.y.div(select(low.y.lessThan(0), nearest, farthest)),
+    )
+    const highest = vec2(
+      high.x.div(select(high.x.greaterThan(0), nearest, farthest)),
+      high.y.div(select(high.y.greaterThan(0), nearest, farthest)),
+    )
+    // The rectangle is drawn at the centre's depth, which is the depth a Gaussian is tested and weighed at
+    const drawn = max(depth, cameraNear.mul(nearMargin)).toVar()
+    const across = mix(lowest, highest, positionGeometry.xy.mul(0.5).add(0.5)).mul(drawn)
+    If(farthest.greaterThanEqual(cameraNear), () => {
+      clip.assign(cameraProjectionMatrix.mul(vec4(across, drawn.negate(), 1)))
+    })
   })
   return clip
 })()
