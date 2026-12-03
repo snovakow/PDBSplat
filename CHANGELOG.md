@@ -2,6 +2,10 @@
 
 Version Release Notes
 
+## 0.8.1 - 2026-12-03
+
+- Ambient occlusion steady as the view turns
+
 ## 0.8.0 - 2026-12-02
 
 - Assembly, drawing the biological assemblies an entry's file defines, such as a whole virus capsid from the one subunit the file holds
