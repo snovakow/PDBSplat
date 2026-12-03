@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import type { Focus } from '../src/options.ts'
+import { assemblyPlacements, type Placements } from '../src/pdb/placements.ts'
 import {
   atomNameOf,
   emptyStructure,
+  noAssemblies,
   residueKey,
   residueNameOf,
   StructureBuilder,
+  type Assemblies,
   type AtomRecord,
   type Structure,
 } from '../src/pdb/structure.ts'
-import type { Focus } from '../src/options.ts'
 import { bindingSite, focusTest, hasLigands, pickedKey } from '../src/viewer/focus.ts'
 
-// Which atoms each Focus keeps, on small residue sets built here
+// Which atoms each Focus keeps, on small residue sets built here, and the ligands' where an assembly places copies
 
 const base: AtomRecord = {
   x: 0,
@@ -35,11 +38,33 @@ const base: AtomRecord = {
   polymer: true,
 }
 
-// A structure of the atoms given, each the base atom with its changes, in order
-function structureOf(atoms: Partial<AtomRecord>[]): Structure {
+// A structure of the atoms given, each the base atom with its changes, in order, and the assemblies its file defines
+function structureOf(atoms: Partial<AtomRecord>[], assemblies: Assemblies = noAssemblies): Structure {
   const builder = new StructureBuilder()
   for (const changes of atoms) builder.add({ ...base, ...changes })
+  builder.setAssemblies(assemblies)
   return builder.finish()
+}
+
+// Assemblies of a file, each by its ID, expression and label chains, with the operators listed
+function assembliesOf(generators: [string, string, string[]][], operators: [string, number[]][]): Assemblies {
+  const ids = [...new Set(generators.map(([id]) => id))]
+  return {
+    list: ids.map((id) => ({ id, oligomers: `${id}-meric` })),
+    generators: generators.map(([assembly, expression, labels]) => ({ assembly, expression, labels })),
+    operators: operators.map(([id, matrix]) => ({ id, matrix })),
+  }
+}
+
+// The identity, and a shift along x by a distance
+const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+const shift = (x: number) => [1, 0, 0, 0, 1, 0, 0, 0, 1, x, 0, 0]
+
+// An assembly's placements, which the tests hold to be there
+function placedBy(structure: Structure, assembly: string): Placements {
+  const placements = assemblyPlacements(structure, assembly)
+  assert.ok(placements)
+  return placements
 }
 
 // A residue's atoms by name, each at its own place along x from the residue's
@@ -48,9 +73,9 @@ function residue(residueName: string, residueNumber: number, names: string[], ch
   return names.map((atomName, i): Partial<AtomRecord> => ({ ...changes, residueName, residueNumber, atomName, x: x + i * 0.1 }))
 }
 
-// The atoms a Focus keeps, each named by its residue and its own name
-const inFocus = (structure: Structure, focus: Focus, picked: number | null = null) => {
-  const kept = focusTest(structure, focus, picked)
+// The atoms a Focus keeps, each named by its residue and its own name, under the entry's own placements or those given
+const inFocus = (structure: Structure, focus: Focus, picked: number | null = null, placements: Placements | null = null) => {
+  const kept = focusTest(structure, focus, picked, placements)
   if (!kept) return null
   const names: string[] = []
   for (let atom = 0; atom < structure.atoms.count; atom++) {
@@ -147,6 +172,67 @@ void test('an entry without ligands keeps every atom, as does a model without th
   const laterOnly = structureOf(residue('HEM', 142, ['FE'], { polymer: false, altLoc: 'B', firstConformation: false }))
   assert.equal(hasLigands(laterOnly), false)
   assert.equal(bindingSite(laterOnly), null)
+})
+
+void test("the ligands focus keeps a residue that a neighbouring copy's ligand holds, in every copy", () => {
+  // Chain A's ligand at the origin, and its serine 20 Å along x, beyond its own ligand's reach. The second copy, 16 Å
+  // along, sets its ligand 4 Å from the first copy's serine
+  const atoms = [
+    ...residue('SER', 61, ['N', 'CA'], { x: 20 }),
+    ...residue('LEU', 88, ['N'], { x: 40 }),
+    ...residue('HEM', 142, ['FE'], { polymer: false, element: 'Fe', labelChain: 'B' }),
+  ]
+  const entry = structureOf(atoms, assembliesOf([['1', '(1,2)', ['A', 'B']]], [['1', identity], ['2', shift(16)]]))
+  const placements = placedBy(entry, '1')
+  assert.deepEqual(inFocus(entry, 'ligands'), ['HEM142 FE'])
+  assert.deepEqual(inFocus(entry, 'ligands', null, placements), ['SER61 N', 'SER61 CA', 'HEM142 FE'])
+  // The site is one flag for each residue's row, which every copy draws by: the second copy's serine, 20 Å from its
+  // own ligand and 36 Å from the first's, is kept with the first copy's, as an end copy of an open assembly keeps what
+  // only its neighbour's ligand holds
+  const site = bindingSite(entry, placements)
+  assert.ok(site)
+  assert.equal(site.length, entry.residues.count)
+  // It's kept beside the entry and its placements, apart from the entry's own
+  assert.equal(bindingSite(entry, placements), site)
+  assert.notEqual(bindingSite(entry), site)
+  assert.deepEqual(siteKeys(entry, bindingSite(entry) ?? new Uint8Array(0)), ['A 142 '])
+  assert.equal(hasLigands(entry, placements), true)
+})
+
+void test('placements that leave the ligands out keep every atom in focus, as an entry without ligands does', () => {
+  // Chain A's alanine 2 Å from chain B's ligand, the first assembly placing chain A alone and the second chain B
+  const entry = structureOf(
+    [...residue('ALA', 1, ['N', 'CA']), ...residue('HEM', 142, ['FE'], { polymer: false, chain: 'B', labelChain: 'B', x: 2 })],
+    assembliesOf([['1', '1', ['A']], ['2', '1', ['B']]], [['1', identity]]),
+  )
+  assert.equal(hasLigands(entry), true)
+  assert.deepEqual(inFocus(entry, 'ligands'), ['ALA1 N', 'ALA1 CA', 'HEM142 FE'])
+  const protein = placedBy(entry, '1')
+  assert.equal(hasLigands(entry, protein), false)
+  assert.equal(bindingSite(entry, protein), null)
+  assert.equal(focusTest(entry, 'ligands', null, protein), null)
+  // Placed alone, the ligand holds no residue, as the alanine isn't drawn
+  const ligand = placedBy(entry, '2')
+  assert.equal(hasLigands(entry, ligand), true)
+  assert.deepEqual(inFocus(entry, 'ligands', null, ligand), ['HEM142 FE'])
+})
+
+void test('a ligand placed under one operator alone holds residues through its own copy only', () => {
+  // The ligand at the origin and the protein around it, the second operator shifting a copy 16 Å along x. The lysine,
+  // 12 Å before the ligand, lies 4 Å from it in the second copy; the aspartate, 12 Å after, would lie 4 Å from the
+  // second copy's ligand
+  const atoms = [
+    ...residue('LYS', 10, ['N'], { x: -12 }),
+    ...residue('ASP', 20, ['N'], { x: 12 }),
+    ...residue('HEM', 142, ['FE'], { polymer: false, labelChain: 'B' }),
+  ]
+  const operators: [string, number[]][] = [['1', identity], ['2', shift(16)]]
+  const whole = structureOf(atoms, assembliesOf([['1', '(1,2)', ['A', 'B']]], operators))
+  assert.deepEqual(inFocus(whole, 'ligands', null, placedBy(whole, '1')), ['LYS10 N', 'ASP20 N', 'HEM142 FE'])
+  // With the ligand's run under the first operator alone, there's no second copy's ligand for the aspartate
+  const split = structureOf(atoms, assembliesOf([['1', '(1,2)', ['A']], ['1', '1', ['B']]], operators))
+  assert.deepEqual(inFocus(split, 'ligands', null, placedBy(split, '1')), ['LYS10 N', 'HEM142 FE'])
+  assert.deepEqual(inFocus(split, 'ligands'), ['HEM142 FE'])
 })
 
 void test('the picked residue and chain keep the picked atom\'s, and nothing is kept out without a pick', () => {

@@ -4,6 +4,7 @@ import { Group } from 'three'
 import { defaultOptions } from '../src/options.ts'
 import { vdwRadii } from '../src/pdb/elements.ts'
 import { mergeLevels } from '../src/pdb/merge.ts'
+import { plainPlacements } from '../src/pdb/placements.ts'
 import { StructureBuilder, type AtomRecord, type Structure } from '../src/pdb/structure.ts'
 import { shownAtoms, shownChoice } from '../src/store.ts'
 import type { TablePaint } from '../src/viewer/atomTable.ts'
@@ -69,6 +70,7 @@ function contentOf(structure: Structure, waters: boolean) {
     modelCount: structure.models.length,
     conformations: options.conformations,
     layered: true,
+    placements: plainPlacements(structure),
   }
   while (!content.paintedFrom(paint)) content.paintOnward(paint, () => undefined)
   return { shown, content }

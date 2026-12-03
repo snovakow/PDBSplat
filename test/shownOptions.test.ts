@@ -32,9 +32,23 @@ const focuses: Pick<ViewOptions, 'focus' | 'fade'>[] = [
   { focus: 'backbone', fade: 0 },
 ]
 const alternates: Conformations[] = ['first', 'all']
+// The asymmetric unit, and an assembly
+const assemblies = ['', '1']
 
-// An entry that holds nothing a control acts on: one model, no alternates, no waters, no hydrogens and no ligands
-const bareEntry: EntryHolds = { models: false, alternates: false, waters: false, hydrogens: false, ligands: false }
+// An entry that holds nothing a control acts on: one model, no alternates, no waters, no hydrogens, no ligands and no
+// assembly that draws a picture of its own
+const bareEntry: EntryHolds = {
+  models: false,
+  alternates: false,
+  waters: false,
+  hydrogens: false,
+  ligands: false,
+  assemblies: false,
+}
+
+// An entry holding everything, its ligands in a chain its assembly leaves out, so that it holds them only while the
+// asymmetric unit is drawn: what an entry holds of its ligands follows the placements drawn
+const ligandsApart = (options: ViewOptions): EntryHolds => ({ ...wholeEntry, ligands: options.assembly === '' })
 
 // The options the tests of the controls read, in every combination, over the opening look
 function* combinations(): Generator<ViewOptions> {
@@ -46,7 +60,9 @@ function* combinations(): Generator<ViewOptions> {
             for (const ao of [0, 1]) {
               for (const bloom of [0, 1]) {
                 for (const ellipsoids of [false, true]) {
-                  yield { ...defaultOptions, style, opacity, ...focus, conformations, highlight, ao, bloom, ellipsoids }
+                  for (const assembly of assemblies) {
+                    yield { ...defaultOptions, style, opacity, ...focus, conformations, highlight, ao, bloom, ellipsoids, assembly }
+                  }
                 }
               }
             }
@@ -58,9 +74,10 @@ function* combinations(): Generator<ViewOptions> {
 }
 
 // What the scene draws by, of the rules the options and the entry decide: the composite, the layers, the back shell,
-// and whether ambient occlusion acts
+// whether ambient occlusion acts, and the placements, an assembly's only where the entry offers one
 function drawnBy(options: ViewOptions, entry: EntryHolds) {
   return {
+    placements: entry.assemblies ? options.assembly : '',
     composite: compositeOf(options),
     weighted: isWeighted(options),
     solids: hasSolids(options),
@@ -84,7 +101,7 @@ void test('each control shows for its styles, and only while the other options l
   ]
   let rows = 0
   for (const options of combinations()) {
-    for (const entry of [wholeEntry, bareEntry]) {
+    for (const entry of [wholeEntry, bareEntry, ligandsApart(options)]) {
       rows++
       const label = `${JSON.stringify(options)} in ${JSON.stringify(entry)}`
       const shows = (option: keyof ViewOptions) => optionShows(option, options, entry)
@@ -123,12 +140,14 @@ void test('each control shows for its styles, and only while the other options l
       assert.equal(shows('waters'), entry.waters, label)
       assert.equal(shows('models'), entry.models, label)
       assert.equal(shows('conformations'), entry.alternates, label)
+      // And the assembly drawn, only for an entry with an assembly that draws a picture of its own
+      assert.equal(shows('assembly'), entry.assemblies, label)
     }
   }
-  assert.equal(rows, 4 * 2 * 3 * 2 * 2 * 2 * 2 * 2 * 2)
+  assert.equal(rows, 4 * 2 * 3 * 2 * 2 * 2 * 2 * 2 * 2 * 3)
 })
 
-void test('each of the four that choose the atoms shown follows what the entry holds, by itself', () => {
+void test('each of the four that choose the atoms shown, and the assembly, follows what the entry holds, by itself', () => {
   const holding = (held: Partial<EntryHolds>): EntryHolds => ({ ...bareEntry, ...held })
   assert.equal(optionShows('models', defaultOptions, holding({ models: true })), true)
   const allButModels = holding({ alternates: true, waters: true, hydrogens: true })
@@ -139,6 +158,9 @@ void test('each of the four that choose the atoms shown follows what the entry h
   assert.equal(optionShows('waters', defaultOptions, holding({ hydrogens: true })), false)
   assert.equal(optionShows('hydrogens', defaultOptions, holding({ hydrogens: true })), true)
   assert.equal(optionShows('hydrogens', defaultOptions, holding({ waters: true })), false)
+  // So does the assembly drawn, which the other four leave hidden
+  assert.equal(optionShows('assembly', defaultOptions, holding({ assemblies: true })), true)
+  assert.equal(optionShows('assembly', defaultOptions, holding({ models: true, alternates: true, waters: true, hydrogens: true })), false)
 })
 
 void test('every control shows for some options', () => {
@@ -170,19 +192,25 @@ void test('a hidden control changes nothing that is drawn, nor which controls sh
     { models: 'all' },
     { waters: true },
     { hydrogens: false },
+    { assembly: '1' },
+    { assembly: '' },
   ]
   const hiddenMoves = new Set<Partial<ViewOptions>>()
+  // Each entry by what it holds under the options, as an entry's ligands follow the assembly drawn
+  const entries = [() => wholeEntry, () => bareEntry, ligandsApart]
   for (const options of combinations()) {
-    for (const entry of [wholeEntry, bareEntry]) {
+    for (const holdsUnder of entries) {
+      const entry = holdsUnder(options)
       for (const move of moves) {
         const moved = Object.keys(move).filter(isOption)
         if (moved.some((option) => optionShows(option, options, entry))) continue
         hiddenMoves.add(move)
         const after: ViewOptions = { ...options, ...move }
+        const later = holdsUnder(after)
         const label = `${JSON.stringify(move)} on ${JSON.stringify(options)} in ${JSON.stringify(entry)}`
-        assert.deepEqual(drawnBy(after, entry), drawnBy(options, entry), label)
+        assert.deepEqual(drawnBy(after, later), drawnBy(options, entry), label)
         for (const option of optionKeys) {
-          assert.equal(optionShows(option, after, entry), optionShows(option, options, entry), label)
+          assert.equal(optionShows(option, after, later), optionShows(option, options, entry), label)
         }
       }
     }
@@ -249,6 +277,10 @@ void test('the opening look shows ambient occlusion, and neither the back shell 
   assert.equal(optionShows('fade', faded, bareEntry), false)
   assert.equal(optionShows('ao', faded, bareEntry), true)
   assert.equal(optionShows('aoRadius', faded, bareEntry), true)
+  // So it does where the assembly drawn leaves the entry's ligands out, and shows again for the asymmetric unit
+  const assembled: ViewOptions = { ...faded, assembly: '1' }
+  assert.equal(optionShows('fade', assembled, ligandsApart(assembled)), false)
+  assert.equal(optionShows('fade', faded, ligandsApart(faded)), true)
   const sideChainsFaded: ViewOptions = { ...faded, focus: 'backbone' }
   assert.equal(optionShows('fade', sideChainsFaded, bareEntry), true)
   assert.equal(optionShows('ao', sideChainsFaded, bareEntry), false)

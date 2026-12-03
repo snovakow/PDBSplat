@@ -1,10 +1,14 @@
 // The pieces an entry is drawn, culled and picked by: each of its chains is one, a group of runs, numbered by the
-// chain's row plus one, so that 0 is no piece. Each piece has a sphere that holds everything it draws at any level, a
-// texel in the piece table that says whether it's drawn at each level and how far it has grown there out of the level
-// coarser, and the stretches of each level's instances it owns, which its pool slots are filled from
+// chain's row plus one, so that 0 is no piece, and where its placements place some of a chain's runs apart from the
+// rest, or leave some of its atoms out, each such set of runs and atoms is a part of its own, numbered after the
+// chains. Each placed piece draws one of them.
+// Each piece has a sphere that holds everything it draws at any level, a texel in the piece table that says whether
+// it's drawn at each level and how far it has grown there out of the level coarser, and the stretches of each level's
+// instances it owns, which its pool slots are filled from
 import { DataArrayTexture, FloatType, NearestFilter, RGBAFormat, type Ray } from 'three'
+import { operatorSize, placeCovariance, placePoint } from '../pdb/placements.ts'
 import type { ShownAtoms, Structure } from '../pdb/structure.ts'
-import { ellipsoidExtent, noPiece } from './ellipsoidGeometry.ts'
+import { covarianceSize, ellipsoidExtent, noPiece, surfaceDeviations } from './ellipsoidGeometry.ts'
 import type { EllipsoidHit } from './rayEllipsoids.ts'
 
 // How many pieces an entry has: one for each chain, and the one that's no piece
@@ -82,38 +86,81 @@ export function lowerBound(sorted: Uint32Array, bound: number) {
   return low
 }
 
-// The shown atoms, piece by piece: for each of a chain's runs, the stretch of the shown list that falls in it. The
-// shown list holds the atoms in the file's order, as a run's atoms are, so each run's shown atoms are one stretch of it
-export function atomSpans(structure: Structure, shown: ShownAtoms): PieceSpans {
+// A set of a chain's runs that some piece holds apart from the rest of its chain, the runs in the chain's order, and
+// the atoms of them it leaves out, by their rows in order, or null where it leaves none out
+export interface SplitPart {
+  chain: number
+  runs: ArrayLike<number>
+  left: Uint32Array | null
+}
+
+// The shown atoms, piece by piece: for each of a chain's runs, the stretch of the shown list that falls in it, and then
+// for each split part, the stretches of its runs, broken where it leaves an atom out. The shown list holds the atoms in
+// the file's order, as a run's atoms are, so each run's shown atoms are one stretch of it
+export function atomSpans(structure: Structure, shown: ShownAtoms, splits: readonly SplitPart[] = []): PieceSpans {
   const { chains, runs } = structure
-  const builder = new SpanBuilder(pieceCount(structure))
+  const builder = new SpanBuilder(pieceCount(structure) + splits.length)
   const rows = shown.rows.subarray(0, shown.count)
+  const add = (run: number, left: Uint32Array | null = null) => {
+    let start = lowerBound(rows, runs.firstAtom[run])
+    const end = lowerBound(rows, runs.firstAtom[run + 1])
+    if (left) {
+      for (let k = lowerBound(left, runs.firstAtom[run]); k < left.length && left[k] < runs.firstAtom[run + 1]; k++) {
+        const at = lowerBound(rows, left[k])
+        if (at >= end || rows[at] !== left[k]) continue
+        builder.add(start, at)
+        start = at + 1
+      }
+    }
+    builder.add(start, end)
+  }
   for (let chain = 0; chain < chains.count; chain++) {
     builder.open(chain + 1)
-    for (let k = chains.firstRun[chain]; k < chains.firstRun[chain + 1]; k++) {
-      const run = chains.runs[k]
-      builder.add(lowerBound(rows, runs.firstAtom[run]), lowerBound(rows, runs.firstAtom[run + 1]))
-    }
+    for (let k = chains.firstRun[chain]; k < chains.firstRun[chain + 1]; k++) add(chains.runs[k])
   }
+  splits.forEach((split, k) => {
+    builder.open(chains.count + 1 + k)
+    for (let r = 0; r < split.runs.length; r++) add(split.runs[r], split.left)
+  })
   return builder.finish()
+}
+
+// The residues a part draws blobs of its own for, as it leaves some of their atoms out and keeps others, by their rows
+// in order, and those blobs, in order
+export interface OwnResidues {
+  residues: Uint32Array
+  blobs: Uint32Array
 }
 
 // A merged level's blobs, piece by piece, where a residue's blobs are numbered together and the residues' in their
 // order: for each stretch of the shown atoms, the blobs from its first residue's first up to its last residue's last,
-// given the residue each shown atom is in, and each residue's first blob and how many it has, by the residue's row
+// given the residue each shown atom is in, and each residue's first blob and how many it has, by the residue's row. A
+// part with residues of its own draws its own blobs for them in place of theirs, after the rest
 export function residueSpans(
   atoms: PieceSpans,
   residueOf: (atom: number) => number,
   firstBlob: Uint32Array,
   blobCount: Uint8Array,
+  own: readonly (OwnResidues | null | undefined)[] = [],
 ): PieceSpans {
   const builder = new SpanBuilder(atoms.sizes.length)
   for (let piece = 0; piece < atoms.sizes.length; piece++) {
     builder.open(piece)
+    const owned = own[piece]
     for (let s = atoms.first[piece]; s < atoms.first[piece + 1]; s++) {
+      const first = residueOf(atoms.start[s])
       const last = residueOf(atoms.end[s] - 1)
-      builder.add(firstBlob[residueOf(atoms.start[s])], firstBlob[last] + blobCount[last])
+      let from = firstBlob[first]
+      if (owned) {
+        for (let k = lowerBound(owned.residues, first); k < owned.residues.length && owned.residues[k] <= last; k++) {
+          const residue = owned.residues[k]
+          builder.add(from, firstBlob[residue])
+          from = firstBlob[residue] + blobCount[residue]
+        }
+      }
+      builder.add(from, firstBlob[last] + blobCount[last])
     }
+    if (owned) for (let k = 0; k < owned.blobs.length; k++) builder.add(owned.blobs[k], owned.blobs[k] + 1)
   }
   return builder.finish()
 }
@@ -146,12 +193,12 @@ export interface DrawnInstances {
   covariances: Float32Array
 }
 
-// A level as its piece's sphere reads it: its spans, and each instance's centre and how far its ellipsoid reaches
-// from it, which a level whose instances' shapes aren't kept works out as it's asked
+// A level as its piece's sphere reads it: its spans, and each instance's centre and covariance, which a level whose
+// instances' shapes aren't kept works out as it's asked
 export interface DrawnLevel {
   spans: PieceSpans
   centreOf: (instance: number, centre: Float64Array) => void
-  extentOf: (instance: number) => number
+  shapeOf: (instance: number, shape: Float32Array) => void
 }
 
 // A level whose centres and covariances are kept, as its sphere reads it
@@ -163,8 +210,37 @@ export function keptLevel({ spans, centers, covariances }: DrawnInstances): Draw
       centre[1] = centers[i * 3 + 1]
       centre[2] = centers[i * 3 + 2]
     },
-    extentOf: (i) => ellipsoidExtent(covariances, i * 6),
+    shapeOf: (i, shape) => {
+      for (let k = 0; k < covarianceSize; k++) shape[k] = covariances[i * covarianceSize + k]
+    },
   }
+}
+
+// An instance's covariance, as a sphere reads it
+const instanceShape = new Float32Array(covarianceSize)
+
+// An instance's centre in its piece's own frame, before a placed level places it
+const ownCentre = new Float64Array(3)
+
+// A level as a placed piece draws it, each instance's centre and covariance placed by the piece's operator
+export function levelPlacedBy(level: DrawnLevel, operators: Float64Array, operator: number): DrawnLevel {
+  return {
+    spans: level.spans,
+    centreOf: (i, centre) => {
+      level.centreOf(i, ownCentre)
+      placePoint(operators, operator, ownCentre, 0, centre, 0)
+    },
+    shapeOf: (i, shape) => {
+      level.shapeOf(i, shape)
+      placeCovariance(operators, operator, shape, 0, shape, 0)
+    },
+  }
+}
+
+// How far an instance of a level reaches from its centre
+export function extentOf(level: DrawnLevel, instance: number) {
+  level.shapeOf(instance, instanceShape)
+  return ellipsoidExtent(instanceShape, 0)
 }
 
 // The floats of a sphere: its centre's x, y and z, and its radius
@@ -177,11 +253,10 @@ const sphereSlack = 1e-6
 // An instance's centre, as a sphere reads it
 const centre = new Float64Array(3)
 
-// Writes the sphere around a piece, in the structure's own space, into the spheres at its place: about the middle of
-// the box around its first level's centres, out to the farthest any instance of any level given reaches from it, or a
-// radius below 0 for a piece that draws nothing
-export function pieceSphere(drawn: readonly DrawnLevel[], piece: number, spheres: Float64Array) {
-  const at = piece * sphereSize
+// Writes the sphere around a piece, in the structure's own space, into the spheres at its place or the place given:
+// about the middle of the box around its first level's centres, out to the farthest any instance of any level given
+// reaches from it, or a radius below 0 for a piece that draws nothing
+export function pieceSphere(drawn: readonly DrawnLevel[], piece: number, spheres: Float64Array, at = piece * sphereSize) {
   const { spans } = drawn[0]
   if (spans.sizes[piece] === 0) {
     spheres[at + 3] = -1
@@ -216,10 +291,155 @@ export function pieceSphere(drawn: readonly DrawnLevel[], piece: number, spheres
         const x = centre[0] - spheres[at]
         const y = centre[1] - spheres[at + 1]
         const z = centre[2] - spheres[at + 2]
-        radius = Math.max(radius, Math.hypot(x, y, z) + level.extentOf(i))
+        radius = Math.max(radius, Math.hypot(x, y, z) + extentOf(level, i))
       }
     }
   }
+  spheres[at + 3] = radius * (1 + sphereSlack) + sphereSlack
+}
+
+// How much the bounds on an instance's reach are widened by, as a share of them and in ångströms, so that rounding never
+// leaves out an instance that reaches farthest
+const boundSlack = 1e-5
+
+// A level as a placed sphere reads it: its spans, its instances' centres as x, y, z triples, the least and the most
+// each reaches from its centre whatever turns it, both by its place, and its instances' shapes, which are worked out
+// only where they're needed
+export interface PlacedLevel {
+  spans: PieceSpans
+  centres: Float64Array
+  reaches: Float64Array
+  shapeOf: (instance: number, shape: Float32Array) => void
+}
+
+// The level given as a placed sphere reads it. The largest of a covariance's rows' sums of magnitudes, which an
+// ellipsoid's reach is taken at, is no smaller than its largest diagonal term, itself no smaller than a third of its
+// trace, and no larger than the root of three times its largest eigenvalue, itself no larger than the trace, and no turn
+// changes a trace
+export function placedLevel(level: DrawnLevel): PlacedLevel {
+  const { spans, centreOf, shapeOf } = level
+  const count = spans.end.reduce((most, end) => Math.max(most, end), 0)
+  const centres = new Float64Array(count * 3)
+  const reaches = new Float64Array(count * 2)
+  for (let i = 0; i < count; i++) {
+    centreOf(i, centre)
+    centres.set(centre, i * 3)
+    shapeOf(i, instanceShape)
+    const trace = Math.max(instanceShape[0] + instanceShape[3] + instanceShape[5], 0)
+    reaches[i * 2] = surfaceDeviations * Math.sqrt(trace / 3) * (1 - boundSlack)
+    reaches[i * 2 + 1] = surfaceDeviations * Math.sqrt(Math.sqrt(3) * trace) * (1 + boundSlack) + boundSlack
+  }
+  return { spans, centres, reaches, shapeOf }
+}
+
+// Each instance's centre as a placed sphere places it, and its distance from the sphere's centre, in the order the
+// sphere reads them, kept from one sphere to the next
+let placedCentres = new Float64Array(0)
+let distances = new Float64Array(0)
+
+// Writes the sphere around a part's instances as an operator places them, as pieceSphere writes it around those
+// instances standing there, into the spheres at the place given. Each centre is placed once, as placePoint places it,
+// and placing a shape is most of the rest of the work, so the instances are first taken at the least they reach, which
+// gives the radius at its least, and only those that may reach past that at their most have their shapes placed
+export function placedSphere(
+  drawn: readonly PlacedLevel[],
+  part: number,
+  operators: Float64Array,
+  operator: number,
+  spheres: Float64Array,
+  at: number,
+) {
+  if (drawn[0].spans.sizes[part] === 0) {
+    spheres[at + 3] = -1
+    return
+  }
+  let count = 0
+  for (const level of drawn) count += level.spans.sizes[part] ?? 0
+  if (distances.length < count) {
+    distances = new Float64Array(Math.max(count, distances.length * 2))
+    placedCentres = new Float64Array(distances.length * 3)
+  }
+  const placed = placedCentres
+  const reached = distances
+  const o = operator * operatorSize
+  const r0 = operators[o]
+  const r1 = operators[o + 1]
+  const r2 = operators[o + 2]
+  const r3 = operators[o + 3]
+  const r4 = operators[o + 4]
+  const r5 = operators[o + 5]
+  const r6 = operators[o + 6]
+  const r7 = operators[o + 7]
+  const r8 = operators[o + 8]
+  const t0 = operators[o + 9]
+  const t1 = operators[o + 10]
+  const t2 = operators[o + 11]
+  let lowX = Infinity
+  let lowY = Infinity
+  let lowZ = Infinity
+  let highX = -Infinity
+  let highY = -Infinity
+  let highZ = -Infinity
+  let k = 0
+  for (let index = 0; index < drawn.length; index++) {
+    const { spans, centres } = drawn[index]
+    for (let s = spans.first[part]; s < spans.first[part + 1]; s++) {
+      for (let i = spans.start[s]; i < spans.end[s]; i++) {
+        const cx = centres[i * 3]
+        const cy = centres[i * 3 + 1]
+        const cz = centres[i * 3 + 2]
+        const px = r0 * cx + r1 * cy + r2 * cz + t0
+        const py = r3 * cx + r4 * cy + r5 * cz + t1
+        const pz = r6 * cx + r7 * cy + r8 * cz + t2
+        placed[k * 3] = px
+        placed[k * 3 + 1] = py
+        placed[k * 3 + 2] = pz
+        k++
+        if (index > 0) continue
+        lowX = Math.min(lowX, px)
+        lowY = Math.min(lowY, py)
+        lowZ = Math.min(lowZ, pz)
+        highX = Math.max(highX, px)
+        highY = Math.max(highY, py)
+        highZ = Math.max(highZ, pz)
+      }
+    }
+  }
+  const x = (lowX + highX) / 2
+  const y = (lowY + highY) / 2
+  const z = (lowZ + highZ) / 2
+  let least = 0
+  k = 0
+  for (const { spans, reaches } of drawn) {
+    for (let s = spans.first[part]; s < spans.first[part + 1]; s++) {
+      for (let i = spans.start[s]; i < spans.end[s]; i++) {
+        const dx = placed[k * 3] - x
+        const dy = placed[k * 3 + 1] - y
+        const dz = placed[k * 3 + 2] - z
+        const distance = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        reached[k++] = distance
+        least = Math.max(least, distance + reaches[i * 2])
+      }
+    }
+  }
+  let radius = 0
+  k = 0
+  for (const { spans, reaches, shapeOf } of drawn) {
+    for (let s = spans.first[part]; s < spans.first[part + 1]; s++) {
+      for (let i = spans.start[s]; i < spans.end[s]; i++) {
+        const near = reached[k] + reaches[i * 2 + 1] < least
+        k++
+        if (near) continue
+        shapeOf(i, instanceShape)
+        placeCovariance(operators, operator, instanceShape, 0, instanceShape, 0)
+        const reach = Math.hypot(placed[k * 3 - 3] - x, placed[k * 3 - 2] - y, placed[k * 3 - 1] - z)
+        radius = Math.max(radius, reach + ellipsoidExtent(instanceShape, 0))
+      }
+    }
+  }
+  spheres[at] = x
+  spheres[at + 1] = y
+  spheres[at + 2] = z
   spheres[at + 3] = radius * (1 + sphereSlack) + sphereSlack
 }
 

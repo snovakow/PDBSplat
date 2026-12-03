@@ -5,6 +5,7 @@ import type { Focus } from '../src/options.ts'
 import { burial as burialOf } from '../src/pdb/burial.ts'
 import { vdwRadii } from '../src/pdb/elements.ts'
 import { hiddenLayer, mergeLevels, partLayer, wholeLayer } from '../src/pdb/merge.ts'
+import { plainPlacements } from '../src/pdb/placements.ts'
 import {
   altLocOf,
   elementOf,
@@ -79,7 +80,7 @@ function entryOf() {
 // The rows of the residues the entry's first model holds: the first, the second and the heme
 const secondResidue = 1
 
-const defaults: Omit<TablePaint, 'shown' | 'structure'> = {
+const defaults: Omit<TablePaint, 'shown' | 'structure' | 'placements'> = {
   colorBy: 'element',
   burial: 0,
   buried: null,
@@ -93,7 +94,7 @@ const defaults: Omit<TablePaint, 'shown' | 'structure'> = {
 }
 
 // The atoms shown under a paint's model and Alternates, as the store selects them
-function shownUnder(structure: Structure, paint: Omit<TablePaint, 'shown' | 'structure'>) {
+function shownUnder(structure: Structure, paint: Omit<TablePaint, 'shown' | 'structure' | 'placements'>) {
   const { flags } = structure.atoms
   return selectAtoms(
     structure,
@@ -104,7 +105,7 @@ function shownUnder(structure: Structure, paint: Omit<TablePaint, 'shown' | 'str
 }
 
 function painted(structure: Structure, changes: Partial<TablePaint>) {
-  const paint = { ...defaults, ...changes }
+  const paint = { placements: plainPlacements(structure), ...defaults, ...changes }
   const shown = shownUnder(structure, paint)
   const table = createAtomTable(shown.count)
   paintAtomTable(table, { ...paint, shown, structure })
@@ -166,7 +167,7 @@ void test('a painted texel is its atom\'s colour, and a paint marks the texture 
   assert.equal(elementOf(entry, shown.rows[0]), 'C')
   assert.deepEqual(texel(table.bytes, 0), [byte(carbon.r), byte(carbon.g), byte(carbon.b), 255])
   assert.equal(table.texture.version, 1)
-  paintAtomTable(table, { ...defaults, shown, structure: entry })
+  paintAtomTable(table, { ...defaults, shown, structure: entry, placements: plainPlacements(entry) })
   assert.equal(table.texture.version, 2)
 })
 
@@ -262,7 +263,8 @@ function proteinOf() {
 void test("under backbone focus a protein's residue blobs are its backbone, whole, and its side chains, faded, which Fade repaints", () => {
   const structure = proteinOf()
   const shown = selectAtoms(structure, () => true)
-  const fadeOf = (focus: Focus, fade: number) => ({ shown, structure, focus, picked: null, fade, model: 1, modelCount: 1, conformations: 'first', layered: true }) as const
+  const placements = plainPlacements(structure)
+  const fadeOf = (focus: Focus, fade: number) => ({ shown, structure, focus, picked: null, fade, model: 1, modelCount: 1, conformations: 'first', layered: true, placements }) as const
   // Focus all draws every atom whole, in one layer
   assert.equal(shownLayers(fadeOf('all', 0.3)), null)
   // Backbone focus draws the backbone whole and the side chains in part, and hides them at Fade 0

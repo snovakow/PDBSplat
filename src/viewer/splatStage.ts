@@ -5,12 +5,14 @@
 import type { Mesh } from 'three'
 import type { NodeMaterial } from 'three/webgpu'
 import type { MergedLevels } from '../pdb/merge.ts'
+import { placeCovariance, placePoint } from '../pdb/placements.ts'
 import type { ShownAtoms, Structure } from '../pdb/structure.ts'
 import type { TablePaint } from './atomTable.ts'
 import { carrierFlag, covarianceSize, createPool, paintSize, shapeSize, slotPaintSize, type Pool } from './ellipsoidGeometry.ts'
 import { writeAtomShape } from './ellipsoids.ts'
 import { fixedLevel, levels, noGroup, PieceCosts, pixelsPerUnit, rasterPixels, vertexPixels, type Level } from './levels.ts'
 import { writeStart } from './morph.ts'
+import { recolorAt } from './placedAtoms.ts'
 import { grownTexel, hiddenTexel, planesSize, sphereInView, sphereSize, viewShare, visibleShare, type PieceTable } from './pieces.ts'
 import { poolSize, type SplatContent } from './splatContent.ts'
 
@@ -145,13 +147,14 @@ export function showNothing(stage: Stage, content: { current: SplatContent | nul
   stage.filledFrom.fill(null)
 }
 
-// Writes a slot's paint, its own and its parent's, from an instance of a level: its parent's where it has one in the
-// level built after, and its own again where it carries itself
-function writePaints(pool: Pool, slot: number, content: SplatContent, level: number, i: number) {
+// Writes a slot's paint, its own and its parent's, from an instance of a level drawn by a piece: its parent's where it
+// has one in the level built after, and its own again where it carries itself, each in the piece's own hue where
+// Colour by chain gives it one
+function writePaints(pool: Pool, slot: number, content: SplatContent, level: number, i: number, piece: number) {
   const owned = content.levels[level]
   if (!owned) return
   const parentLevel = content.parentOf(level)
-  const parent = parentLevel && owned.parents ? owned.parents[i] : noGroup
+  const parent = parentLevel ? content.parentAt(level, content.partOf(piece), i) : noGroup
   const source = parent === noGroup || !parentLevel ? owned.paint : parentLevel.paint
   const from = (parent === noGroup ? i : parent) * paintSize
   const at = slot * slotPaintSize
@@ -159,23 +162,36 @@ function writePaints(pool: Pool, slot: number, content: SplatContent, level: num
     pool.paint[at + k] = owned.paint[i * paintSize + k]
     pool.paint[at + paintSize + k] = source[from + k]
   }
+  const { recolors } = content
+  if (recolors) {
+    recolorAt(pool.paint, at, recolors, piece)
+    recolorAt(pool.paint, at + paintSize, recolors, piece)
+  }
 }
+
+// A parent's centre and covariance placed by a piece's operator, reused by every fill
+const placedCentre = new Float64Array(3)
+const placedCovariance = new Float64Array(covarianceSize)
 
 // Writes a piece's instances at a level into its pool, refusing where they don't fit: each one's shape, what it grows
 // from out of its parent in the level built after, and its paints, with the carrier's flag where it carries its
 // parent. An instance with no parent there, as a chain's blob has none, and as a hidden atom's is in no blob, carries
-// itself, growing from its own shape
+// itself, growing from its own shape. The piece draws its part's instances, each shape and its parent's placed by the
+// piece's operator, its centre moved and its covariance turned, unless that's the identity
 function fillPiece(pool: Pool, content: SplatContent, level: number, piece: number, frame: number) {
   const owned = content.levels[level]
   if (!owned) return false
-  const { spans, blobs, parents } = owned
-  let slot = pool.fill(piece, spans.sizes[piece], frame)
+  const { spans, blobs } = owned
+  const part = content.partOf(piece)
+  let slot = pool.fill(piece, spans.sizes[part], frame)
   if (slot < 0) return false
-  const { structure, shown, radii, shape } = content
+  const { structure, shown, radii, shape, placements } = content
   const { positions } = structure.atoms
   const { shapes, starts, pieces } = pool
   const parentLevel = content.parentOf(level)
-  for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
+  const operator = content.operatorOf(piece)
+  const moved = placements !== null && !content.inPlace(piece)
+  for (let s = spans.first[part]; s < spans.first[part + 1]; s++) {
     for (let i = spans.start[s]; i < spans.end[s]; i++, slot++) {
       const at = slot * shapeSize
       if (blobs) {
@@ -186,8 +202,12 @@ function fillPiece(pool: Pool, content: SplatContent, level: number, piece: numb
         for (let k = 0; k < 3; k++) shapes[at + k] = positions[atom * 3 + k]
         writeAtomShape(shapes, at + 3, structure, atom, radii, shape)
       }
-      writePaints(pool, slot, content, level, i)
-      const parent = parentLevel?.blobs && parents ? parents[i] : noGroup
+      if (moved) {
+        placePoint(placements.operators, operator, shapes, at, shapes, at)
+        placeCovariance(placements.operators, operator, shapes, at + 3, shapes, at + 3)
+      }
+      writePaints(pool, slot, content, level, i, piece)
+      const parent = parentLevel?.blobs ? content.parentAt(level, part, i) : noGroup
       if (parent === noGroup || !parentLevel?.blobs) {
         for (let k = 0; k < shapeSize; k++) starts[at + k] = shapes[at + k]
         pieces[slot] = (piece | carrierFlag) >>> 0
@@ -195,7 +215,11 @@ function fillPiece(pool: Pool, content: SplatContent, level: number, piece: numb
       }
       const carries = parentLevel.carriers?.[parent] === i
       const { centers, covariances } = parentLevel.blobs
-      writeStart(starts, at, shapes, at, shapes, at + 3, centers, parent * 3, covariances, parent * covarianceSize, carries)
+      if (moved) {
+        placePoint(placements.operators, operator, centers, parent * 3, placedCentre, 0)
+        placeCovariance(placements.operators, operator, covariances, parent * covarianceSize, placedCovariance, 0)
+        writeStart(starts, at, shapes, at, shapes, at + 3, placedCentre, 0, placedCovariance, 0, carries)
+      } else writeStart(starts, at, shapes, at, shapes, at + 3, centers, parent * 3, covariances, parent * covarianceSize, carries)
       if (carries) pieces[slot] = (piece | carrierFlag) >>> 0
     }
   }
@@ -208,8 +232,9 @@ function repaintPiece(pool: Pool, content: SplatContent, level: number, piece: n
   let slot = pool.slotOf(piece)
   if (!owned || slot < 0) return
   const { spans } = owned
-  for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
-    for (let i = spans.start[s]; i < spans.end[s]; i++, slot++) writePaints(pool, slot, content, level, i)
+  const part = content.partOf(piece)
+  for (let s = spans.first[part]; s < spans.first[part + 1]; s++) {
+    for (let i = spans.start[s]; i < spans.end[s]; i++, slot++) writePaints(pool, slot, content, level, i, piece)
   }
   pool.repainted(piece)
 }
@@ -236,10 +261,11 @@ export function resizePools(
   structure: Structure,
   merged: MergedLevels | null,
   meshes: readonly Mesh<Pool['geometry'], NodeMaterial>[][],
+  copies = 1,
 ) {
   stage.pools.forEach((pool, index) => {
     if (!pool) return
-    const size = poolSize(structure, levels[index], merged)
+    const size = poolSize(structure, levels[index], merged, copies)
     if (pool.capacity >= size && pool.capacity <= size * poolSlack) return
     const next = createPool(size, stage.table.capacity)
     for (const mesh of meshes[index] ?? []) mesh.geometry = next.geometry
@@ -298,7 +324,7 @@ function holds(stage: Stage, current: SplatContent, level: number, piece: number
   const pool = stage.pools[level]
   const owned = current.levels[level]
   if (!pool || !owned) return false
-  if (owned.spans.sizes[piece] === 0) return true
+  if (owned.spans.sizes[current.partOf(piece)] === 0) return true
   if (pool.slotOf(piece) >= 0) {
     pool.see(piece, frame)
     return true
@@ -351,15 +377,16 @@ function place(stage: Stage, current: SplatContent, state: Frames, view: View) {
   state.stale = false
   state.drawn.fill(0)
   const frame = ++state.frame
-  const { spheres } = current
-  const pieces = current.atoms.sizes.length
+  // Each placed piece, by its sphere as placed, drawing its part's instances, sized as its part is
+  const spheres = current.pieceSpheres
+  const pieces = current.pieceTotal
   if (current.detail !== 'auto') {
     const level = fixedLevel(current.detail, current.offered)
     for (let piece = 1; piece < pieces; piece++) {
       const at = piece * sphereSize
       const inView =
         spheres[at + 3] >= 0 && sphereInView(view.widened, spheres[at], spheres[at + 1], spheres[at + 2], spheres[at + 3])
-      if (inView && current.levels[level]?.spans.sizes[piece] && holds(stage, current, level, piece, frame)) {
+      if (inView && current.levels[level]?.spans.sizes[current.partOf(piece)] && holds(stage, current, level, piece, frame)) {
         show(stage, state, piece, level, grownTexel)
       } else hidePiece(stage, piece)
     }
@@ -387,16 +414,17 @@ function place(stage: Stage, current: SplatContent, state: Frames, view: View) {
     // is taken at the size it fills the view with
     const depth = (x - eye[0]) * forward[0] + (y - eye[1]) * forward[1] + (z - eye[2]) * forward[2]
     const k = costs.count++
+    const part = current.partOf(piece)
     costs.pieces[k] = piece
     costs.weights[k] = viewShare(view.planes, view.widened, x, y, z, radius)
     costs.visible[k] = visibleShare(view.planes, x, y, z, radius)
     costs.pixels[k] = pixelsPerUnit(view.height, view.fov, Math.max(depth, radius))
-    costs.atomSizes[k] = current.pieceSizes[piece * 2]
-    costs.residueSizes[k] = current.pieceSizes[piece * 2 + 1]
+    costs.atomSizes[k] = current.pieceSizes[part * 2]
+    costs.residueSizes[k] = current.pieceSizes[part * 2 + 1]
     costs.finest[k] = finest
     for (let level = 0; level < levels.length; level++) {
-      costs.instances[k * levels.length + level] = current.levels[level]?.spans.sizes[piece] ?? 0
-      costs.variances[k * levels.length + level] = current.pieceVariances[piece * levels.length + level]
+      costs.instances[k * levels.length + level] = current.levels[level]?.spans.sizes[part] ?? 0
+      costs.variances[k * levels.length + level] = current.pieceVariances[part * levels.length + level]
     }
   }
   const threshold = costs.thresholdFor(budgetFor(stage, current, view.budget))
@@ -428,12 +456,13 @@ function place(stage: Stage, current: SplatContent, state: Frames, view: View) {
     for (let level = nearest; level <= farthest; level++) {
       const pool = stage.pools[level]
       const owned = current.levels[level]
-      if (!pool || !owned || owned.spans.sizes[piece] === 0) continue
+      const size = owned?.spans.sizes[current.partOf(piece)] ?? 0
+      if (!pool || !owned || size === 0) continue
       if (pool.slotOf(piece) >= 0) {
         if (pool.seenIn(piece) < frame) pool.see(piece, frame - 0.5)
       } else if (fillPiece(pool, current, level, piece, frame)) {
         pool.see(piece, frame - 0.5)
-        ahead -= owned.spans.sizes[piece]
+        ahead -= size
       }
     }
   }

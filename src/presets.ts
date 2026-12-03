@@ -15,8 +15,8 @@ export interface Preset {
 
 // What each preset starts from: plain solid spheres in their chains' colours with every effect off, and the settings
 // that matter only while something else is on, Bloom's radius and threshold, AO's radius and Fade, as the page opens
-// with them. The options that choose the atoms shown, and Spin, are here only to make a whole set, as a preset never
-// applies them
+// with them. Assembly, the options that choose the atoms shown, and Spin are here only to make a whole set, as a preset
+// never applies them
 const plain: ViewOptions = {
   style: 'spheres',
   resolution: 2,
@@ -32,6 +32,7 @@ const plain: ViewOptions = {
   detail: 'auto',
   colorBy: 'chain',
   burial: 0,
+  assembly: '',
   hydrogens: true,
   waters: false,
   models: 'first',
@@ -221,13 +222,14 @@ export const presets: readonly Preset[] = [
   },
 ]
 
-// The options with a preset chosen: its look, with Hydrogens, Waters, Models, Alternates and Spin as they were, as the
-// first four choose the atoms shown and Spin moves the view, rather than any of them setting how the atoms are drawn
+// The options with a preset chosen: its look, with Assembly, Hydrogens, Waters, Models, Alternates and Spin as they
+// were, as Assembly chooses the copies drawn, the next four the atoms shown, and Spin moves the view, rather than any
+// of them setting how the atoms are drawn
 export function withPreset(
-  { hydrogens, waters, models, conformations, spin }: ViewOptions,
+  { assembly, hydrogens, waters, models, conformations, spin }: ViewOptions,
   preset: Preset,
 ): ViewOptions {
-  return { ...preset.options, hydrogens, waters, models, conformations, spin }
+  return { ...preset.options, assembly, hydrogens, waters, models, conformations, spin }
 }
 
 // The preset whose look the options have, or undefined once a control of the look has moved from every preset's. A

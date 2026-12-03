@@ -7,10 +7,20 @@ import { Ray, type Object3D } from 'three'
 import type { Detail } from '../options.ts'
 import { hiddenLayer, partLayer, wholeLayer, type MergedLevels } from '../pdb/merge.ts'
 import { vdwRadius } from '../pdb/elements.ts'
+import {
+  copiesLeftOut,
+  copiesOf,
+  leavesOut,
+  pieceRuns,
+  placePoint,
+  turnDirection,
+  type Placements,
+} from '../pdb/placements.ts'
 import { chainOf, roomToGrow, sameChoice, type ShownAtoms, type ShownChoice, type Structure } from '../pdb/structure.ts'
 import type { PickTest } from '../store.ts'
+import { pieceRecolors } from './atomColors.ts'
 import { isPickable, paintAtoms, paintMergedRange, type TablePaint } from './atomTable.ts'
-import { covarianceSize, ellipsoidExtent, paintSize, surfaceDeviations } from './ellipsoidGeometry.ts'
+import { covarianceSize, paintSize, surfaceDeviations } from './ellipsoidGeometry.ts'
 import { writeAtomShape, type AtomShape } from './ellipsoids.ts'
 import { drawnDiameter, levels, noGroup, type Grouping, type Level } from './levels.ts'
 import { cutAlong } from './nearPlane.ts'
@@ -18,16 +28,24 @@ import {
   atomSpans,
   chainSpans,
   keptLevel,
+  levelPlacedBy,
   noPieces,
+  extentOf,
   pickByPieces,
   pieceCount,
   pieceSphere,
   PieceWalk,
+  placedLevel,
+  placedSphere,
   residueSpans,
   sphereSize,
   spheresReach,
+  lowerBound,
   type DrawnLevel,
+  type OwnResidues,
   type PieceSpans,
+  type PlacedLevel,
+  type SplitPart,
 } from './pieces.ts'
 import { rayInto } from './placement.ts'
 import { ellipsoidEntry, invertCovariance, type EllipsoidHit } from './rayEllipsoids.ts'
@@ -56,51 +74,57 @@ const drawnLayers = 2
 
 // How many instances an entry has at a level, at most, or is expected to have once it has all arrived: its atoms, or
 // its residues or chains, or the blobs merged for them, where those are more, as a residue or a chain has a blob in
-// each layer its atoms are drawn in
-export function entryCount(structure: Structure, level: Level, merged: MergedLevels | null = null) {
+// each layer its atoms are drawn in; each as many times as its placements place a chain at most, and with a blob of
+// its own in each layer for each piece, as one holding only some of its chain's runs has, at the chains
+export function entryCount(structure: Structure, level: Level, merged: MergedLevels | null = null, copies = 1) {
   const count =
     level === 'atoms'
       ? structure.atoms.count
       : level === 'residues'
         ? Math.max(structure.residues.count, merged?.residues.count ?? 0)
         : Math.max(structure.chains.count, merged?.chains.count ?? 0)
-  return expectedOf(structure, count)
+  const placed = copies === 1 ? count : count * copies + (level === 'chains' ? structure.chains.count * copies * drawnLayers : 0)
+  return expectedOf(structure, placed)
 }
 
 // How many slots an entry's pool at a level is made with: as many as its instances, or as an entry still arriving is
 // expected to have with a margin, up to the level's capacity
-export function poolSize(structure: Structure, level: Level, merged: MergedLevels | null = null) {
-  const count = entryCount(structure, level, merged)
+export function poolSize(structure: Structure, level: Level, merged: MergedLevels | null = null, copies = 1) {
+  const count = entryCount(structure, level, merged, copies)
   return Math.max(1, Math.min(poolCapacity[level], structure.whole ? count : Math.ceil(count * arrivingMargin)))
 }
 
 // Which levels' instances, as the shown atoms and the blobs last merged count them, or as they're expected to once the
-// entry has all arrived, fit their pools: the atoms shown, the residues' blobs, and the chains, which always do. A
-// level that doesn't fit isn't drawn, so no pool is made for it. Each is 1 or 0, in the levels' order, as one key that
-// changes only as a level comes to fit or stops
-export function fittingLevels(shownCount: number, merged: MergedLevels | null, structure: Structure) {
+// entry has all arrived, each as many times as a chain is placed at most, fit their pools: the atoms shown, the
+// residues' blobs, and the chains, which always do. A level that doesn't fit isn't drawn, so no pool is made for it.
+// Each is 1 or 0, in the levels' order, as one key that changes only as a level comes to fit or stops
+export function fittingLevels(shownCount: number, merged: MergedLevels | null, structure: Structure, copies = 1) {
   const residues = merged?.residues.count ?? structure.residues.count
-  return [expectedOf(structure, shownCount) <= poolCapacity.atoms, expectedOf(structure, residues) <= poolCapacity.residues, true]
+  return [
+    expectedOf(structure, shownCount * copies) <= poolCapacity.atoms,
+    expectedOf(structure, residues * copies) <= poolCapacity.residues,
+    true,
+  ]
     .map(Number)
     .join('')
 }
 
-// The levels Detail builds for an entry: every level under auto, each piece drawn at its own and grown out of the
-// next, and otherwise the one it asks for, followed by the coarser ones as far as the first whose pool holds all of the
-// entry's, so that one level always fits, each drawn whole
-export function builtLevels(detail: Detail, structure: Structure): readonly Level[] {
+// The levels Detail builds for an entry, placed as many times as a chain is at most: every level under auto, each
+// piece drawn at its own and grown out of the next, and otherwise the one it asks for, followed by the coarser ones as
+// far as the first whose pool holds all of the entry's, so that one level always fits, each drawn whole
+export function builtLevels(detail: Detail, structure: Structure, copies = 1): readonly Level[] {
   if (detail === 'auto') return levels
   const built: Level[] = []
   for (let index = levels.indexOf(detail); index < levels.length; index++) {
     built.push(levels[index])
-    if (entryCount(structure, levels[index]) <= poolCapacity[levels[index]]) break
+    if (entryCount(structure, levels[index], null, copies) <= poolCapacity[levels[index]]) break
   }
   return built
 }
 
 // Whether Detail builds a merged level for an entry, whose blobs the loader merges
-export function buildsMerged(detail: Detail, structure: Structure) {
-  return builtLevels(detail, structure).some((level) => level !== 'atoms')
+export function buildsMerged(detail: Detail, structure: Structure, copies = 1) {
+  return builtLevels(detail, structure, copies).some((level) => level !== 'atoms')
 }
 
 // A level as its pool is filled from it: the instances each piece owns, a merged level's blobs with its members'
@@ -134,8 +158,9 @@ const reachStep = 1 << 18
 const wholeColorings = new Set(['bfactor', 'rainbow', 'structure'])
 
 // Whether the paint of a later snapshot of the same entry as it arrives differs from an earlier one's only by the atoms
-// it adds, so that only those need painting: the options the same, and the entry's having all arrived changing
-// nothing a colouring or a focus waits for
+// it adds, so that only those need painting: the options the same, the placements the same or both the plain entry's,
+// which paint alike though each snapshot has its own, and the entry's having all arrived changing nothing a colouring
+// or a focus waits for
 function grownFrom(earlier: TablePaint, later: TablePaint) {
   const { arrival } = later.structure
   if (!arrival || earlier.structure.arrival !== arrival || earlier.structure === later.structure) return false
@@ -149,7 +174,8 @@ function grownFrom(earlier: TablePaint, later: TablePaint) {
     earlier.model === later.model &&
     earlier.modelCount === later.modelCount &&
     earlier.conformations === later.conformations &&
-    earlier.layered === later.layered
+    earlier.layered === later.layered &&
+    (earlier.placements === later.placements || (earlier.placements.plain && later.placements.plain))
   if (!same) return false
   const waited = wholeColorings.has(later.colorBy) || later.focus === 'ligands'
   return !waited || earlier.structure.whole === later.structure.whole
@@ -179,10 +205,10 @@ const centreAt = new Float64Array(3)
 // How much a widened sphere is padded by, as a share of its radius, so that rounding never leaves an instance outside
 const widenSlack = 1e-6
 
-// Widens a piece's sphere to hold each instance of a level it owns from a place in the level's list on, where it
-// reaches past it: to the smallest sphere holding both, its centre moved towards the instance
-function widenSphere(level: DrawnLevel, piece: number, from: number, spheres: Float64Array) {
-  const at = piece * sphereSize
+// Widens a piece's sphere, at its place among the spheres or the place given, to hold each instance of a level it owns
+// from a place in the level's list on, where it reaches past it: to the smallest sphere holding both, its centre moved
+// towards the instance
+function widenSphere(level: DrawnLevel, piece: number, from: number, spheres: Float64Array, at = piece * sphereSize) {
   const { spans } = level
   for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
     for (let i = Math.max(spans.start[s], from); i < spans.end[s]; i++) {
@@ -191,7 +217,7 @@ function widenSphere(level: DrawnLevel, piece: number, from: number, spheres: Fl
       const dy = centreAt[1] - spheres[at + 1]
       const dz = centreAt[2] - spheres[at + 2]
       const distance = Math.hypot(dx, dy, dz)
-      const extent = level.extentOf(i)
+      const extent = extentOf(level, i)
       const reach = distance + extent
       const radius = spheres[at + 3]
       if (reach <= radius) continue
@@ -247,6 +273,10 @@ export class SplatContent {
   readonly offered: boolean[] = levels.map(() => false)
   pieceSizes = new Float64Array(0)
   pieceVariances = new Float64Array(0)
+  // The atoms' and residues' spans that the split parts leaving atoms out would have if they left none, which their
+  // sizes are measured from, so that every copy of a chain measures alike whatever it leaves to an earlier copy, with
+  // the spans they were made beside
+  private whole: { of: readonly (PieceSpans | null)[]; atoms: PieceSpans; residues: PieceSpans | null } | null = null
   // How far from the structure's centre what's drawn reaches: from the pieces' spheres while the entry arrives, and
   // exactly once it has
   reach = 0
@@ -269,6 +299,23 @@ export class SplatContent {
   private drawn: DrawnLevel[] | null = null
   // The pick's walk through the pieces, for as many as there are
   private walk = new PieceWalk(0)
+  // The placements it draws, or null for a plain entry's, which draw each chain once where it stands, and with them
+  // the sets of runs they place apart from the rest of a chain, or of runs and the atoms they leave out of them, each a
+  // part numbered after the chains; each part's residues of its own and their blobs, by the part, and each split part's
+  // blob for each of those residues' own blobs it takes the place of, with the shown atoms each is merged from and where
+  // they're numbered from; each placed piece's part; each part's placed
+  // pieces, as a list by the part and where each part's starts in it; each piece's sphere as it's placed; and under
+  // Colour by chain, each piece's paint taken from its chain's hue to its own
+  readonly placements: Placements | null
+  readonly splits: SplitPart[] = []
+  private ownResidues: (OwnResidues | null)[] = []
+  private ownBlobs: (Map<number, number> | null)[] = []
+  private ownMembers: number[][] = []
+  private ownBase = 0
+  private readonly partOfPiece: Uint32Array = new Uint32Array(0)
+  private readonly partPieces: { first: Uint32Array; pieces: Uint32Array } | null = null
+  private placed = new Float64Array(0)
+  recolors: Float32Array | null = null
   // The pointer's ray tested against what it draws, and what takes that pick away from the store's list where it's on it
   readonly pickTest: PickTest
   unregister: () => void = () => undefined
@@ -282,7 +329,43 @@ export class SplatContent {
     radii: number[],
     structureObject: Object3D,
     register: (pick: PickTest) => () => void,
+    placements: Placements | null = null,
   ) {
+    this.placements = placements && !placements.plain ? placements : null
+    if (this.placements) {
+      const { pieces } = this.placements
+      const chainCount = structure.chains.count
+      // A piece holding only some of its chain's runs, or leaving some of the shown atoms out as another piece draws
+      // an atom where it places them, draws the part those runs and atoms make, one for each distinct set
+      const left = copiesLeftOut(structure, this.placements, shown.mask)
+      const splitParts = new Map<string, number>()
+      this.partOfPiece = new Uint32Array(pieces.count + 1)
+      for (let piece = 1; piece <= pieces.count; piece++) {
+        const runs = pieces.runs[piece]
+        const chain = pieces.chain[piece]
+        const leaves = left[piece]
+        if (!runs && !leaves) {
+          this.partOfPiece[piece] = chain + 1
+          continue
+        }
+        const key = `${chain} ${runs?.join(',') ?? 'all'} ${leaves?.join(',') ?? ''}`
+        let part = splitParts.get(key)
+        if (part === undefined) {
+          part = chainCount + 1 + this.splits.length
+          splitParts.set(key, part)
+          this.splits.push({ chain, runs: runs ?? pieceRuns(structure, pieces, piece), left: leaves })
+        }
+        this.partOfPiece[piece] = part
+      }
+      const parts = chainCount + 1 + this.splits.length
+      const first = new Uint32Array(parts + 1)
+      for (let piece = 1; piece <= pieces.count; piece++) first[this.partOfPiece[piece] + 1]++
+      for (let part = 0; part < parts; part++) first[part + 1] += first[part]
+      const filled = first.slice(0, parts)
+      const list = new Uint32Array(pieces.count)
+      for (let piece = 1; piece <= pieces.count; piece++) list[filled[this.partOfPiece[piece]]++] = piece
+      this.partPieces = { first, pieces: list }
+    }
     this.entry = structure.arrival ?? structure
     this.structure = structure
     this.shown = { ...shown, count: 0 }
@@ -290,7 +373,7 @@ export class SplatContent {
     this.detail = detail
     this.shape = shape
     this.radii = radii
-    this.built = builtLevels(detail, structure)
+    this.built = builtLevels(detail, structure, this.placements ? copiesOf(this.placements) : 1)
     this.structureObject = structureObject
     this.levels = levels.map(() => null)
     for (const level of this.built) {
@@ -306,6 +389,122 @@ export class SplatContent {
   parentOf(level: number): LevelContent | null {
     const parent = this.levels[level + 1]
     return parent?.blobs ? parent : null
+  }
+
+  // The parent an instance of a level grows out of for a part, or none: its own parent, but for a split part's atom in a
+  // residue the part has blobs of its own for, which grows out of the part's own blob, and for a split part's residue,
+  // which grows out of the split part's own chain blob in its parent's layer
+  parentAt(level: number, part: number, i: number) {
+    const owned = this.levels[level]
+    const parentLevel = this.parentOf(level)
+    const parent = parentLevel?.blobs && owned?.parents ? owned.parents[i] : noGroup
+    const chainCount = this.structure.chains.count
+    if (parent === noGroup || part <= chainCount) return parent
+    const split = part - chainCount - 1
+    if (levels[level + 1] === 'residues') return this.ownBlobs[split]?.get(parent) ?? parent
+    if (levels[level + 1] !== 'chains') return parent
+    const { chain } = this.splits[split]
+    const layer = parent === this.chainBlobs[chain * drawnLayers] ? 0 : 1
+    const own = this.chainBlobs[(part - 1) * drawnLayers + layer]
+    return own >= 0 ? own : parent
+  }
+
+  // How many pieces it places, with the one that's no piece: a plain entry's chains, or its placements' pieces
+  get pieceTotal() {
+    return this.placements ? this.placements.pieces.count + 1 : pieceCount(this.structure)
+  }
+
+  // The part a placed piece draws, and the operator that places it
+  partOf(piece: number) {
+    return this.placements ? this.partOfPiece[piece] : piece
+  }
+
+  operatorOf(piece: number) {
+    return this.placements ? this.placements.pieces.operator[piece] : 0
+  }
+
+  // Whether a piece is drawn where its part stands, by the identity
+  inPlace(piece: number) {
+    return !this.placements || this.placements.identities[this.placements.pieces.operator[piece]] === 1
+  }
+
+  // Each placed piece's sphere: its part's own for a plain entry, and otherwise its part's placed by its operator
+  get pieceSpheres() {
+    return this.placements ? this.placed : this.spheres
+  }
+
+  // How many parts it draws from: the chains, and after them the split parts
+  private partsTotal() {
+    return pieceCount(this.structure) + this.splits.length
+  }
+
+  // Calls a visitor with each placed piece that draws a part, and for a chain, those that draw its split parts too
+  eachPlaced(part: number, visit: (piece: number) => void) {
+    const placed = this.partPieces
+    if (!placed) {
+      visit(part)
+      return
+    }
+    const chainCount = this.structure.chains.count
+    const visitPart = (of: number) => {
+      for (let k = placed.first[of]; k < placed.first[of + 1]; k++) visit(placed.pieces[k])
+    }
+    visitPart(part)
+    if (part > chainCount) return
+    this.splits.forEach((split, k) => {
+      if (split.chain === part - 1) visitPart(chainCount + 1 + k)
+    })
+  }
+
+  // The placed pieces of the parts given
+  private placedOf(parts: readonly number[]): number[] {
+    if (!this.placements) return [...parts]
+    const pieces: number[] = []
+    for (const part of parts) this.eachPlaced(part, (piece) => pieces.push(piece))
+    return pieces
+  }
+
+  // Makes the spheres of the pieces that draw the parts given, or of every piece, each as its part's own is made, from
+  // the part's instances as the piece's operator places them, their centres and their shapes, so that a copy has the
+  // sphere the same chain standing where the copy does would have, as neither the middle of a box nor an ellipsoid's
+  // reach along the axes turns with what it's taken from. A piece without a sphere takes one from everything it draws,
+  // only the shapes of the instances that may reach farthest placed, by bounds on their reach that no turn changes; and
+  // given the place in each drawn level its part's sphere was widened from, or below 0 for a level it wasn't, a piece
+  // with a sphere widens it as its part's was, as that sphere depends on what it held before
+  private placeSpheres(parts: readonly number[] | null = null, widenFrom: readonly number[] | null = null) {
+    const { placements } = this
+    if (!placements) return
+    const total = this.pieceTotal
+    let some = parts
+    if (this.placed.length < total * sphereSize) {
+      this.placed = new Float64Array(total * sphereSize).fill(-1)
+      some = null
+    }
+    const drawn = this.drawnLevels()
+    let levelsPlaced: PlacedLevel[] | null = null
+    const { operators, identities } = placements
+    const placeSphere = (piece: number) => {
+      const operator = placements.pieces.operator[piece]
+      const part = this.partOfPiece[piece]
+      const at = piece * sphereSize
+      const turned = identities[operator] !== 1
+      if (widenFrom && this.placed[at + 3] >= 0) {
+        drawn.forEach((level, k) => {
+          if (widenFrom[k] < 0) return
+          widenSphere(turned ? levelPlacedBy(level, operators, operator) : level, part, widenFrom[k], this.placed, at)
+        })
+      } else if (turned) {
+        levelsPlaced ??= drawn.map(placedLevel)
+        placedSphere(levelsPlaced, part, operators, operator, this.placed, at)
+      } else pieceSphere(drawn, part, this.placed, at)
+    }
+    if (some) for (const part of some) this.eachPlaced(part, placeSphere)
+    else for (let piece = 1; piece < total; piece++) placeSphere(piece)
+  }
+
+  // Whether it draws the placements given: a plain entry's, or the same placements
+  placedBy(placements: Placements) {
+    return placements.plain ? this.placements === null : this.placements === placements
   }
 
   // Whether it can grow into a later snapshot of its entry with these shown atoms and blobs: the same entry, choice,
@@ -394,6 +593,10 @@ export class SplatContent {
     for (let i = 0; i < count; i++) if (layerOf(before, i) !== layerOf(after, i)) touched[chainOf(structure, rows[i])] = 1
     const changed: number[] = []
     for (let chain = 0; chain < chainRows; chain++) if (touched[chain]) changed.push(chain + 1)
+    // And the split parts of those chains
+    this.splits.forEach((split, k) => {
+      if (touched[split.chain]) changed.push(chainRows + 1 + k)
+    })
 
     // The chains' blobs numbered again, in each layer as their first residue there comes, the whole one first
     const chainBlobs = new Int32Array(Math.max(this.chainBlobs.length, chainRows * drawnLayers)).fill(-1)
@@ -569,18 +772,21 @@ export class SplatContent {
     this.merged = merged
     this.drawn = null
 
-    // The merged levels' spans, the atoms' parents, and each chain blob's carrier among its residues' blobs
-    const pieces = pieceCount(structure)
+    // The merged levels' spans, the atoms' parents, each chain blob's carrier among its residues' blobs, and each split
+    // part's blobs made again
+    const pieces = this.partsTotal()
     const residueOfShown = (i: number) => residue[rows[i]]
-    this.levels.forEach((owned, index) => {
-      if (!owned?.blobs) return
-      owned.spans = levels[index] === 'residues' ? residueSpans(this.atoms, residueOfShown, this.residueFirst, this.residueBlobs) : chainSpans(pieces, this.chainBlobs, drawnLayers)
-    })
+    if (residues?.blobs) residues.spans = residueSpans(this.atoms, residueOfShown, this.residueFirst, this.residueBlobs)
     const atomsLevel = this.levels[0]
     if (atomsLevel) atomsLevel.parents = residueGroups
     if (residues?.blobs && residues.parents && chains?.blobs) {
       chains.carriers = new Uint32Array(Math.max(chainCount, 1)).fill(noGroup)
-      this.carryChains(Array.from({ length: pieces - 1 }, (_, k) => k + 1))
+      this.carryChains(Array.from({ length: chainRows }, (_, k) => k + 1))
+    }
+    this.mergeOwnResidues()
+    if (chains?.blobs) {
+      this.mergeSplits()
+      chains.spans = chainSpans(pieces, this.chainBlobs, drawnLayers)
     }
 
     // The touched pieces' spheres widened to hold their new blobs, and their sizes, which levels are offered, and the
@@ -589,11 +795,12 @@ export class SplatContent {
     for (const piece of changed) {
       for (let k = 1; k < drawn.length; k++) widenSphere(drawn[k], piece, 0, this.spheres)
     }
+    this.placeSpheres(changed, drawn.map((_, k) => (k === 0 ? -1 : 0)))
     this.measurePieces(changed)
     this.offer(slots)
-    this.reach = spheresReach(this.spheres, pieces, center[0], center[1], center[2])
-    this.reaching = this.startReach(center)
-    return changed
+    this.reach = spheresReach(this.pieceSpheres, this.pieceTotal, center[0], center[1], center[2])
+    this.reaching = this.placements ? null : this.startReach(center)
+    return this.placedOf(changed)
   }
 
   // Takes the atoms a later snapshot of the entry shows after the ones it has, with the blobs merged for them, and
@@ -763,8 +970,8 @@ export class SplatContent {
     this.structure = structure
     this.shown = shown
     this.merged = merged
-    this.atoms = atomSpans(structure, shown)
-    const pieces = pieceCount(structure)
+    this.atoms = atomSpans(structure, shown, this.splits)
+    const pieces = this.partsTotal()
     const changed: number[] = []
     for (let piece = 1; piece < pieces; piece++) {
       if ((before[piece] ?? 0) !== this.atoms.sizes[piece]) changed.push(piece)
@@ -774,13 +981,17 @@ export class SplatContent {
       if (!owned) return
       if (!owned.blobs) owned.spans = this.atoms
       else if (levels[index] === 'residues') owned.spans = residueSpans(this.atoms, residueOfShown, this.residueFirst, this.residueBlobs)
-      else owned.spans = chainSpans(pieces, this.chainBlobs, drawnLayers)
     })
     // Each atom's parent is its residue's blob in its layer
     const atomsLevel = this.levels[0]
     if (atomsLevel) atomsLevel.parents = residues?.blobs ? residues.blobs.grouping.groups : null
-    // Each chain blob of a piece whose atoms changed is carried by its residues' blob nearest its centre
-    this.carryChains(changed)
+    // Each chain blob of a piece whose atoms changed is carried by its residues' blob nearest its centre, and once all
+    // the atoms are in, each split part has blobs of its own, for the residues it keeps only some atoms of and for its
+    // chain
+    this.carryChains(changed.filter((piece) => piece <= structure.chains.count))
+    if (complete) this.mergeOwnResidues()
+    if (complete && chains?.blobs) this.mergeSplits()
+    if (chains?.blobs) chains.spans = chainSpans(pieces, this.chainBlobs, drawnLayers)
 
     // The spheres of the pieces that changed, each about its first level and holding every level it draws
     // A piece with no sphere yet draws nothing, which its radius below 0 says. A piece new in this batch takes its sphere
@@ -791,50 +1002,71 @@ export class SplatContent {
     )
     const drawn = this.drawnLevels()
     const firstNew = [from, firstResidueBlob, 0]
+    const widenFrom = drawn.map((_, k) => firstNew[k === 0 ? 0 : levels.indexOf(this.built.filter((built) => built !== 'atoms')[k - 1])])
     for (const piece of changed) {
       if (this.spheres[piece * sphereSize + 3] < 0) {
         pieceSphere(drawn, piece, this.spheres)
         continue
       }
-      drawn.forEach((level, k) => {
-        const index = k === 0 ? 0 : levels.indexOf(this.built.filter((built) => built !== 'atoms')[k - 1])
-        widenSphere(level, piece, firstNew[index], this.spheres)
-      })
+      drawn.forEach((level, k) => widenSphere(level, piece, widenFrom[k], this.spheres))
     }
-    if (this.walk.pieces.length !== pieces) this.walk = new PieceWalk(pieces)
+    this.placeSpheres(changed, widenFrom)
+    if (this.walk.pieces.length !== this.pieceTotal) this.walk = new PieceWalk(this.pieceTotal)
 
     this.measurePieces(changed)
     this.offer(slots)
-    // How far the levels reach from the centre, from the spheres while the entry arrives and exactly once it has
-    this.reach = spheresReach(this.spheres, pieces, center[0], center[1], center[2])
-    this.reaching = structure.whole ? this.startReach(center) : null
-    return changed
+    // How far the levels reach from the centre, from the spheres while the entry arrives and exactly once it has; a
+    // placed entry's from its pieces' placed spheres
+    this.reach = spheresReach(this.pieceSpheres, this.pieceTotal, center[0], center[1], center[2])
+    this.reaching = structure.whole && !this.placements ? this.startReach(center) : null
+    return this.placedOf(changed)
   }
 
   // Which levels are offered, as their instances so far stand to their pools' slots
   offer(slots: (level: Level) => number) {
     this.levels.forEach((owned, index) => {
       if (!owned) return
-      const count = owned.blobs ? owned.blobs.grouping.count : this.shown.count
-      owned.offered = count <= slots(levels[index])
+      owned.offered = this.countAt(index) <= slots(levels[index])
       this.offered[index] = owned.offered
     })
   }
 
-  // How many instances a level has
+  // How many instances a level draws: its own, or each of its parts' as many times as its pieces place it
   countAt(level: number) {
     const owned = this.levels[level]
     if (!owned) return 0
-    return owned.blobs ? owned.blobs.grouping.count : this.shown.count
+    if (!this.placements) return owned.blobs ? owned.blobs.grouping.count : this.shown.count
+    let count = 0
+    for (let piece = 1; piece < this.pieceTotal; piece++) count += owned.spans.sizes[this.partOfPiece[piece]] ?? 0
+    return count
+  }
+
+  // The spans the sizes are measured from: the atoms' and residues' own, but for a split part that leaves atoms out,
+  // the ones it would have if it left none, which are those of its runs whole
+  private wholeSpans() {
+    const residues = this.levels[1]
+    const spans = residues?.blobs ? residues.spans : null
+    if (this.whole && this.whole.of[0] === this.atoms && this.whole.of[1] === spans) return this.whole
+    let atoms = this.atoms
+    let wholeResidues = spans
+    if (this.splits.some((split) => split.left)) {
+      const { rows } = this.shown
+      const { residue } = this.structure.atoms
+      atoms = atomSpans(this.structure, this.shown, this.splits.map((split) => ({ ...split, left: null })))
+      if (spans) wholeResidues = residueSpans(atoms, (i) => residue[rows[i]], this.residueFirst, this.residueBlobs)
+    }
+    this.whole = { of: [this.atoms, spans], atoms, residues: wholeResidues }
+    return this.whole
   }
 
   // Under auto, the sizes and summed variances of the pieces given: the atoms' from a sample of each piece's atoms,
   // evenly spaced, as their shapes aren't kept, and each merged level's from its blobs, all of them for the variances
   // and a sample for the size. A piece's residues are taken as no smaller than its atoms, and its atoms' size stands in
-  // for its residues' where none are built
+  // for its residues' where none are built. A split part that leaves atoms out is sampled as if it left none, so that
+  // its sizes and its atoms' mean variance are its chain's, as a sample's places move when its count does
   private measurePieces(pieces: readonly number[]) {
     if (this.detail !== 'auto') return
-    const count = pieceCount(this.structure)
+    const count = this.partsTotal()
     this.pieceSizes = roomFor(this.pieceSizes, count * 2, (length) => new Float64Array(Math.max(length, this.pieceSizes.length * 2)))
     this.pieceVariances = roomFor(this.pieceVariances, count * levels.length, (length) =>
       new Float64Array(Math.max(length, this.pieceVariances.length * 2)),
@@ -854,14 +1086,16 @@ export class SplatContent {
       const sorted = sample.subarray(0, taken).sort()
       return taken % 2 === 1 ? sorted[taken >> 1] : (sorted[(taken >> 1) - 1] + sorted[taken >> 1]) / 2
     }
+    const whole = this.wholeSpans()
     for (const piece of pieces) {
       const at = piece * levels.length
       pieceVariances.fill(0, at, at + levels.length)
       const owned = this.atoms.sizes[piece] ?? 0
-      const taken = Math.min(owned, pieceSample)
+      const listed = whole.atoms.sizes[piece] ?? 0
+      const taken = Math.min(listed, pieceSample)
       let summed = 0
       for (let k = 0; k < taken; k++) {
-        const i = instanceAt(this.atoms, piece, Math.floor(((k + 0.5) * owned) / taken))
+        const i = instanceAt(whole.atoms, piece, Math.floor(((k + 0.5) * listed) / taken))
         writeAtomShape(atomShape, 0, structure, shown.rows[i], radii, shape)
         const variance = (atomShape[0] + atomShape[3] + atomShape[5]) / 3
         summed += variance
@@ -885,10 +1119,11 @@ export class SplatContent {
         }
         pieceVariances[at + level] = variance
         if (levels[level] !== 'residues') continue
-        const blobs = spans.sizes[piece] ?? 0
+        const sized = whole.residues ?? spans
+        const blobs = sized.sizes[piece] ?? 0
         const sampled = Math.min(blobs, pieceSample)
         for (let k = 0; k < sampled; k++) {
-          const i = instanceAt(spans, piece, Math.floor(((k + 0.5) * blobs) / sampled))
+          const i = instanceAt(sized, piece, Math.floor(((k + 0.5) * blobs) / sampled))
           sample[k] = drawnDiameter(covariances, i * covarianceSize, surfaceDeviations)
         }
         if (sampled > 0) pieceSizes[piece * 2 + 1] = Math.max(median(sampled), atomSize)
@@ -919,7 +1154,7 @@ export class SplatContent {
         for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
           for (let i = spans.start[s]; i < spans.end[s]; i++) {
             level.centreOf(i, centre)
-            const reach = Math.hypot(centre[0] - cx, centre[1] - cy, centre[2] - cz) + level.extentOf(i)
+            const reach = Math.hypot(centre[0] - cx, centre[1] - cy, centre[2] - cz) + extentOf(level, i)
             if (reach > work.reach) work.reach = reach
             tested++
           }
@@ -948,6 +1183,7 @@ export class SplatContent {
       this.chainPaint.fill(0)
       this.chainPaintWeight.fill(0)
     }
+    if (this.painted !== inputs) this.recolors = this.recolorsFor(inputs)
     this.painted = inputs
     const { rows, count } = this.shown
     const from = this.paintedTo
@@ -957,15 +1193,22 @@ export class SplatContent {
     let to = Math.min(count, from + paintStep)
     while (to < count && residue[rows[to]] === residue[rows[to - 1]]) to++
     paintAtoms(this.atomPaint, inputs, from, to)
-    this.paintBlobs(from, to)
     this.paintedTo = to
+    this.paintBlobs(from, to)
     let last = -1
     for (let i = from; i < to; i++) {
       const piece = chainOf(this.structure, rows[i]) + 1
       if (piece === last) continue
       last = piece
-      repainted(piece)
+      this.eachPlaced(piece, repainted)
     }
+    // A split part's blobs are painted from all its atoms, once they're painted
+    if (to === count) this.splits.forEach((_, k) => this.eachPlaced(this.structure.chains.count + 1 + k, repainted))
+  }
+
+  // Under Colour by chain, a placed entry's pieces each take a hue of their own in place of their chain's
+  private recolorsFor(inputs: TablePaint) {
+    return this.placements && inputs.colorBy === 'chain' ? pieceRecolors(this.structure, this.shown, this.placements) : null
   }
 
   // Takes the paint of content for the same shown atoms painted through from the same inputs, as content made afresh
@@ -977,9 +1220,10 @@ export class SplatContent {
     this.atomPaint.set(previous.atomPaint.subarray(0, count * paintSize))
     this.chainPaint.fill(0)
     this.chainPaintWeight.fill(0)
+    this.paintedTo = count
     this.paintBlobs(0, count)
     this.painted = inputs
-    this.paintedTo = count
+    this.recolors = this.recolorsFor(inputs)
   }
 
   // Paints the merged levels' blobs from the shown atoms' paint from one place up to another, a residue's end. A
@@ -1003,6 +1247,281 @@ export class SplatContent {
         if (!(total > 0)) continue
         for (let k = 0; k < paintSize; k++) chains.paint[blob * paintSize + k] = this.chainPaint[blob * paintSize + k] / total
       }
+      if (to === this.shown.count) this.paintSplits()
+    }
+    if (to === this.shown.count) this.paintOwnResidues()
+  }
+
+  // Each atom's layer among its chain's blobs, by its place among the shown atoms, or -1 where it's in none
+  private chainLayerOf(i: number, chain: number) {
+    const blob = this.levels[2]?.blobs?.grouping.groups[i] ?? noGroup
+    if (blob === noGroup) return -1
+    return blob === this.chainBlobs[chain * drawnLayers] ? 0 : 1
+  }
+
+  // Calls a visitor with each shown atom of each split part, by its place among the shown atoms, with the blob of its
+  // split part it's in, or none
+  private eachSplitAtom(visit: (i: number, blob: number) => void) {
+    const chainCount = this.structure.chains.count
+    const { atoms } = this
+    this.splits.forEach(({ chain }, k) => {
+      const part = chainCount + 1 + k
+      for (let s = atoms.first[part]; s < atoms.first[part + 1]; s++) {
+        for (let i = atoms.start[s]; i < atoms.end[s]; i++) {
+          const layer = this.chainLayerOf(i, chain)
+          visit(i, layer < 0 ? noGroup : this.chainBlobs[(part - 1) * drawnLayers + layer])
+        }
+      }
+    })
+  }
+
+  // Merges each split part's own residue blobs, for each residue it leaves some shown atoms out of and keeps others, one
+  // in each layer the atoms it keeps are drawn in, as the residues' own are merged: the centre their weighted mean, and
+  // the covariance their scatter about it plus the weighted mean of their own covariances, each carried by its member
+  // nearest its centre and growing out of the chain blob its residue's does. They're numbered after the residues' own
+  // blobs, whose columns are copied to hold them, and painted from their atoms, and the residues' spans are made again
+  // with them. A residue all of whose shown atoms a part leaves out has no blob in it, as its spans pass it by
+  private mergeOwnResidues() {
+    const residues = this.levels[1]
+    this.ownResidues = []
+    this.ownBlobs = []
+    this.ownMembers = []
+    if (!residues?.blobs || this.splits.length === 0) return
+    const { structure, shown } = this
+    const { rows } = shown
+    const count = this.shown.count
+    const { residue, positions } = structure.atoms
+    const firstAtom = structure.residues.firstAtom
+    const { groups } = residues.blobs.grouping
+    const base = residues.blobs.grouping.count
+    const chainCount = structure.chains.count
+    // Each own blob's members, by their places among the shown atoms, and the residue blob it takes the place of
+    const members: number[][] = []
+    const replaced: number[] = []
+    this.splits.forEach(({ left }, k) => {
+      if (!left) return
+      const own = new Map<number, number>()
+      const ownRows: number[] = []
+      let last = -1
+      for (const atom of left) {
+        const row = residue[atom]
+        if (row === last) continue
+        last = row
+        const kept: number[] = []
+        const end = lowerBound(rows.subarray(0, count), firstAtom[row + 1])
+        for (let i = lowerBound(rows.subarray(0, count), firstAtom[row]); i < end; i++) {
+          if (groups[i] !== noGroup && !leavesOut(left, rows[i])) kept.push(i)
+        }
+        if (kept.length === 0) continue
+        ownRows.push(row)
+        for (const i of kept) {
+          let blob = own.get(groups[i])
+          if (blob === undefined) {
+            blob = base + members.length
+            own.set(groups[i], blob)
+            members.push([])
+            replaced.push(groups[i])
+          }
+          members[blob - base].push(i)
+        }
+      }
+      if (own.size === 0) return
+      this.ownBlobs[k] = own
+      this.ownResidues[chainCount + 1 + k] = { residues: Uint32Array.from(ownRows), blobs: Uint32Array.from([...own.values()].sort((a, b) => a - b)) }
+    })
+    if (members.length === 0) return
+    const total = base + members.length
+    const centers = new Float32Array(total * 3)
+    centers.set(residues.blobs.centers.subarray(0, base * 3))
+    const covariances = new Float32Array(total * covarianceSize)
+    covariances.set(residues.blobs.covariances.subarray(0, base * covarianceSize))
+    const paint = new Uint8ClampedArray(total * paintSize)
+    paint.set(residues.paint.subarray(0, base * paintSize))
+    const grownColumn = (column: Uint32Array | null) => {
+      if (!column) return null
+      const grown = new Uint32Array(total).fill(noGroup)
+      grown.set(column.subarray(0, base))
+      return grown
+    }
+    const parents = grownColumn(residues.parents)
+    const carriers = grownColumn(residues.carriers)
+    const { radii, shape } = this
+    members.forEach((own, at) => {
+      const blob = base + at
+      let weight = 0
+      const centre = [0, 0, 0]
+      for (const i of own) {
+        weight += this.weights[i]
+        for (let k = 0; k < 3; k++) centre[k] += this.weights[i] * positions[rows[i] * 3 + k]
+      }
+      for (let k = 0; k < 3; k++) centers[blob * 3 + k] = centre[k] / weight
+      const sums = new Float64Array(covarianceSize)
+      let nearest = Infinity
+      for (const i of own) {
+        const atom = rows[i]
+        writeAtomShape(atomShape, 0, structure, atom, radii, shape)
+        const dx = positions[atom * 3] - centers[blob * 3]
+        const dy = positions[atom * 3 + 1] - centers[blob * 3 + 1]
+        const dz = positions[atom * 3 + 2] - centers[blob * 3 + 2]
+        const w = this.weights[i]
+        sums[0] += w * (dx * dx + atomShape[0])
+        sums[1] += w * (dx * dy + atomShape[1])
+        sums[2] += w * (dx * dz + atomShape[2])
+        sums[3] += w * (dy * dy + atomShape[3])
+        sums[4] += w * (dy * dz + atomShape[4])
+        sums[5] += w * (dz * dz + atomShape[5])
+        const distance = dx * dx + dy * dy + dz * dz
+        if (carriers && distance < nearest) {
+          nearest = distance
+          carriers[blob] = i
+        }
+      }
+      for (let k = 0; k < covarianceSize; k++) covariances[blob * covarianceSize + k] = sums[k] / weight
+      if (parents && residues.parents) parents[blob] = residues.parents[replaced[at]]
+    })
+    residues.blobs.centers = centers
+    residues.blobs.covariances = covariances
+    residues.paint = paint
+    residues.parents = parents
+    residues.carriers = carriers
+    this.ownMembers = members
+    this.ownBase = base
+    residues.spans = residueSpans(this.atoms, (i) => residue[rows[i]], this.residueFirst, this.residueBlobs, this.ownResidues)
+    this.drawn = null
+    this.paintOwnResidues()
+  }
+
+  // Paints each split part's own residue blobs from their atoms painted so far, weighted as the residues' own are
+  private paintOwnResidues() {
+    const residues = this.levels[1]
+    if (!residues?.blobs || this.ownMembers.length === 0) return
+    const base = this.ownBase
+    const sums = new Float64Array(paintSize)
+    this.ownMembers.forEach((own, at) => {
+      sums.fill(0)
+      let weight = 0
+      for (const i of own) {
+        if (i >= this.paintedTo) continue
+        weight += this.weights[i]
+        for (let k = 0; k < paintSize; k++) sums[k] += this.weights[i] * this.atomPaint[i * paintSize + k]
+      }
+      if (weight > 0) for (let k = 0; k < paintSize; k++) residues.paint[(base + at) * paintSize + k] = sums[k] / weight
+    })
+  }
+
+  // Merges each split part's own chain blobs, one in each layer its shown atoms are drawn in, as the chains' own are
+  // merged: the centre their weighted mean, and the covariance their scatter about it plus the weighted mean of their
+  // own covariances, each carried by its part's residue blob nearest its centre. They're numbered after the chains'
+  // own blobs, whose columns are copied to hold them, and painted from their atoms
+  private mergeSplits() {
+    const chains = this.levels[2]
+    if (this.splits.length === 0 || !chains?.blobs) return
+    const { structure, shown, radii, shape } = this
+    const { positions } = structure.atoms
+    const chainCount = structure.chains.count
+    const base = chains.blobs.grouping.count
+    const needed = (chainCount + this.splits.length) * drawnLayers
+    if (this.chainBlobs.length < needed) {
+      const grown = new Int32Array(needed).fill(-1)
+      grown.set(this.chainBlobs)
+      this.chainBlobs = grown
+    }
+    // Each split part's blob in each layer it has atoms in, numbered on from the chains' own
+    let total = base
+    this.splits.forEach(({ chain }, k) => {
+      const part = chainCount + 1 + k
+      const present = [false, false]
+      for (let s = this.atoms.first[part]; s < this.atoms.first[part + 1]; s++) {
+        for (let i = this.atoms.start[s]; i < this.atoms.end[s]; i++) {
+          const layer = this.chainLayerOf(i, chain)
+          if (layer >= 0) present[layer] = true
+        }
+      }
+      for (let layer = 0; layer < drawnLayers; layer++) this.chainBlobs[(part - 1) * drawnLayers + layer] = present[layer] ? total++ : -1
+    })
+    const weights = new Float64Array(total)
+    const centres = new Float64Array(total * 3)
+    this.eachSplitAtom((i, blob) => {
+      if (blob === noGroup) return
+      const atom = shown.rows[i]
+      weights[blob] += this.weights[i]
+      for (let k = 0; k < 3; k++) centres[blob * 3 + k] += this.weights[i] * positions[atom * 3 + k]
+    })
+    for (let blob = base; blob < total; blob++) for (let k = 0; k < 3; k++) centres[blob * 3 + k] /= weights[blob]
+    const sums = new Float64Array(total * covarianceSize)
+    this.eachSplitAtom((i, blob) => {
+      if (blob === noGroup) return
+      const atom = shown.rows[i]
+      const weight = this.weights[i]
+      writeAtomShape(atomShape, 0, structure, atom, radii, shape)
+      const dx = positions[atom * 3] - centres[blob * 3]
+      const dy = positions[atom * 3 + 1] - centres[blob * 3 + 1]
+      const dz = positions[atom * 3 + 2] - centres[blob * 3 + 2]
+      const at = blob * covarianceSize
+      sums[at] += weight * (dx * dx + atomShape[0])
+      sums[at + 1] += weight * (dx * dy + atomShape[1])
+      sums[at + 2] += weight * (dx * dz + atomShape[2])
+      sums[at + 3] += weight * (dy * dy + atomShape[3])
+      sums[at + 4] += weight * (dy * dz + atomShape[4])
+      sums[at + 5] += weight * (dz * dz + atomShape[5])
+    })
+    const centers = new Float32Array(total * 3)
+    centers.set(chains.blobs.centers.subarray(0, base * 3))
+    const covariances = new Float32Array(total * covarianceSize)
+    covariances.set(chains.blobs.covariances.subarray(0, base * covarianceSize))
+    for (let blob = base; blob < total; blob++) {
+      for (let k = 0; k < 3; k++) centers[blob * 3 + k] = centres[blob * 3 + k]
+      for (let k = 0; k < covarianceSize; k++) covariances[blob * covarianceSize + k] = sums[blob * covarianceSize + k] / weights[blob]
+    }
+    chains.blobs.centers = centers
+    chains.blobs.covariances = covariances
+    const paint = new Uint8ClampedArray(total * paintSize)
+    paint.set(chains.paint.subarray(0, base * paintSize))
+    chains.paint = paint
+    // Each split blob's carrier, its part's residue blob nearest its centre, the earliest of those as near
+    const residues = this.levels[1]
+    if (chains.carriers && residues?.blobs && residues.parents) {
+      const carriers = new Uint32Array(total).fill(noGroup)
+      carriers.set(chains.carriers.subarray(0, base))
+      const nearest = new Float64Array(total).fill(Infinity)
+      const residueCentres = residues.blobs.centers
+      const { spans } = residues
+      this.splits.forEach((_, k) => {
+        const part = chainCount + 1 + k
+        for (let s = spans.first[part]; s < spans.first[part + 1]; s++) {
+          for (let blob = spans.start[s]; blob < spans.end[s]; blob++) {
+            const own = this.parentAt(1, part, blob)
+            if (own === noGroup || own < base) continue
+            const distance =
+              (residueCentres[blob * 3] - centers[own * 3]) ** 2 +
+              (residueCentres[blob * 3 + 1] - centers[own * 3 + 1]) ** 2 +
+              (residueCentres[blob * 3 + 2] - centers[own * 3 + 2]) ** 2
+            if (distance < nearest[own]) {
+              nearest[own] = distance
+              carriers[own] = blob
+            }
+          }
+        }
+      })
+      chains.carriers = carriers
+    }
+    this.paintSplits()
+  }
+
+  // Paints each split part's blobs from its atoms painted so far, weighted as the chains' own are
+  private paintSplits() {
+    const chains = this.levels[2]
+    if (this.splits.length === 0 || !chains?.blobs) return
+    const total = chains.paint.length / paintSize
+    const sums = new Float64Array(total * paintSize)
+    const weights = new Float64Array(total)
+    this.eachSplitAtom((i, blob) => {
+      if (blob === noGroup || blob >= total || i >= this.paintedTo) return
+      weights[blob] += this.weights[i]
+      for (let k = 0; k < paintSize; k++) sums[blob * paintSize + k] += this.weights[i] * this.atomPaint[i * paintSize + k]
+    })
+    for (let blob = 0; blob < total; blob++) {
+      if (weights[blob] > 0) for (let k = 0; k < paintSize; k++) chains.paint[blob * paintSize + k] = sums[blob * paintSize + k] / weights[blob]
     }
   }
 
@@ -1055,10 +1574,7 @@ export class SplatContent {
         centre[1] = positions[at + 1]
         centre[2] = positions[at + 2]
       },
-      extentOf: (i) => {
-        writeAtomShape(atomShape, 0, structure, shown.rows[i], radii, shape)
-        return ellipsoidExtent(atomShape, 0)
-      },
+      shapeOf: (i, out) => writeAtomShape(out, 0, structure, shown.rows[i], radii, shape),
     }
     const drawn = [atoms]
     for (const level of this.built) {
@@ -1078,7 +1594,7 @@ export class SplatContent {
       return Math.hypot(spheres[at] - cx, spheres[at + 1] - cy, spheres[at + 2] - cz) + spheres[at + 3]
     }
     const order: number[] = []
-    for (let piece = 1; piece < pieceCount(this.structure); piece++) if (spheres[piece * sphereSize + 3] >= 0) order.push(piece)
+    for (let piece = 1; piece < this.partsTotal(); piece++) if (spheres[piece * sphereSize + 3] >= 0) order.push(piece)
     order.sort((a, b) => bound(b) - bound(a))
     return { center, order, next: 0, reach: 0 }
   }
@@ -1133,37 +1649,56 @@ export class SplatContent {
   // the pointer at every level, and an atom of the blob under it. It passes through an atom faded far out of focus, and
   // through whatever the cut has taken. The ray is tested in the structure's own space, where the atoms' ellipsoids
   // are, and the cut is as far along it there as in the scene. Only the pieces whose spheres it passes through are
-  // tested, nearest first, and each atom's ellipsoid is worked out as it's tested, from the atoms arrived so far
+  // tested, nearest first, each in its part's own frame, the ray taken there by the inverse of the piece's operator,
+  // which a rotation and a shift leave distances along it as they were, and each atom's ellipsoid is worked out as it's
+  // tested, from the atoms arrived so far. The hit is the atom and the piece it's in
   private pick(structureObject: Object3D): PickTest {
     const found: EllipsoidHit = { index: -1, distance: Infinity }
     const local = new Ray()
+    const placed = new Ray()
+    const point = new Float64Array(3)
+    const turned = new Float64Array(3)
     const shapeOf = new Float32Array(covarianceSize)
     const inverse = new Float32Array(covarianceSize)
-    // How far along the ray the cut lies, for the pick under way
-    const along = { cut: 0 }
+    // How far along the ray the cut lies, and the piece of the nearest hit, for the pick under way
+    const along = { cut: 0, piece: 0 }
     const testPiece = (piece: number) => {
-      const { atoms, shown, structure, radii, shape, atomPaint } = this
+      const { atoms, shown, structure, radii, shape, atomPaint, placements } = this
       const { positions } = structure.atoms
-      for (let s = atoms.first[piece]; s < atoms.first[piece + 1]; s++) {
+      const part = this.partOf(piece)
+      let ray = local
+      if (placements && !this.inPlace(piece)) {
+        const operator = this.operatorOf(piece)
+        local.origin.toArray(point)
+        placePoint(placements.inverses, operator, point, 0, point, 0)
+        local.direction.toArray(turned)
+        turnDirection(placements.inverses, operator, turned, 0, turned, 0)
+        placed.origin.fromArray(point)
+        placed.direction.fromArray(turned)
+        ray = placed
+      }
+      for (let s = atoms.first[part]; s < atoms.first[part + 1]; s++) {
         for (let i = atoms.start[s]; i < atoms.end[s]; i++) {
           const atom = shown.rows[i]
           writeAtomShape(shapeOf, 0, structure, atom, radii, shape)
           invertCovariance(shapeOf, 0, inverse, 0)
-          const distance = ellipsoidEntry(local, positions, atom * 3, inverse, 0, along.cut)
+          const distance = ellipsoidEntry(ray, positions, atom * 3, inverse, 0, along.cut)
           if (distance > found.distance || (distance === found.distance && i > found.index)) continue
           if (!isPickable(atomPaint, i)) continue
           found.index = i
           found.distance = distance
+          along.piece = piece
         }
       }
     }
     return (raycaster, hit) => {
       if (this.shown.count === 0) return
       along.cut = cutAlong(raycaster.ray, raycaster.camera)
-      pickByPieces(rayInto(raycaster.ray, structureObject, local), this.spheres, along.cut, this.walk, found, testPiece)
+      pickByPieces(rayInto(raycaster.ray, structureObject, local), this.pieceSpheres, along.cut, this.walk, found, testPiece)
       if (found.index < 0 || found.distance >= hit.distance) return
       hit.atom = this.shown.rows[found.index]
       hit.distance = found.distance
+      hit.piece = this.placements ? along.piece : 0
     }
   }
 }

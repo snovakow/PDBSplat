@@ -12,14 +12,17 @@ import {
 } from 'three'
 import { NodeMaterial } from 'three/webgpu'
 import { vdwRadii } from '../pdb/elements.ts'
+import type { Placements } from '../pdb/placements.ts'
 import type { ShownAtoms, Structure } from '../pdb/structure.ts'
 import type { ColorBy } from '../options.ts'
 import { shownAtoms, useStore, type PickTest } from '../store.ts'
 import { requestField } from '../surface/surfaceWorker.ts'
-import { createAtomTable, paintAtomTable, type AtomTable, type TablePaint } from './atomTable.ts'
+import { pieceRecolors } from './atomColors.ts'
+import { createAtomTable, paintAtoms, paintAtomTable, type AtomTable, type TablePaint } from './atomTable.ts'
 import { useBounds } from './bounds.ts'
 import { fieldMarch, type FieldMarch } from './field.ts'
 import { cutAlong, setDrawnReach } from './nearPlane.ts'
+import { placeAtoms, recolorAt, tooManyPlaced, type PlacedAtoms } from './placedAtoms.ts'
 import { rayInto } from './placement.ts'
 import { nearestSphere, type SphereHit } from './raySpheres.ts'
 
@@ -34,6 +37,9 @@ interface Field {
   table: AtomTable
   structure: Structure
   shown: ShownAtoms
+  // The atoms as placed, which the field was sampled from, and the placements that placed them
+  placed: PlacedAtoms
+  placements: Placements
   unregister: () => void
 }
 
@@ -52,6 +58,7 @@ export function ProteinField({ structureObject }: Props) {
   const bounds = useBounds()
   const structure = useStore((s) => s.structure)
   const shown = useStore(shownAtoms)
+  const placements = useStore((s) => s.placements)
   const colorBy = useStore((s) => s.options.colorBy)
   const burial = useStore((s) => s.options.burial)
   // Each atom's burial, once the loader has worked it out
@@ -97,22 +104,18 @@ export function ProteinField({ structureObject }: Props) {
     // still arriving is sampled once it all has, as a field can't grow by parts
     if (current.field && current.field.structure !== structure) discard(current)
     if (!structure.whole) return undefined
-    if (shown.count === 0) {
+    // Nothing is drawn with no atoms shown, nor with more placed than a field is sampled from, as Status says
+    if (shown.count === 0 || tooManyPlaced(structure, shown, placements)) {
       discard(current)
       return undefined
     }
 
-    const centers = new Float32Array(shown.count * 3)
-    const radii = new Float32Array(shown.count)
-    const { positions, element } = structure.atoms
+    const placed = placeAtoms(structure, shown, placements)
+    const { centers, shownIndex, pieces } = placed
+    const radii = new Float32Array(placed.count)
+    const { element } = structure.atoms
     const elementRadii = vdwRadii(structure.elements)
-    for (let i = 0; i < shown.count; i++) {
-      const atom = shown.rows[i]
-      centers[i * 3] = positions[atom * 3]
-      centers[i * 3 + 1] = positions[atom * 3 + 1]
-      centers[i * 3 + 2] = positions[atom * 3 + 2]
-      radii[i] = elementRadii[element[atom]] * scale
-    }
+    for (let k = 0; k < placed.count; k++) radii[k] = elementRadii[element[shown.rows[shownIndex ? shownIndex[k] : k]]] * scale
 
     // A cancelled request can still arrive, during a drag or while models play, and shows until the latest does,
     // unless its entry has gone. Results arrive in the order they were asked for, so one never replaces a newer field
@@ -122,8 +125,8 @@ export function ProteinField({ structureObject }: Props) {
         const target = drawn.current
         if (!target || useStore.getState().structure !== structure) return
         const { options } = useStore.getState()
-        const table = createAtomTable(shown.count)
-        paintAtomTable(table, paintOf(shown, structure, options.colorBy, options.burial, buriedIn(structure)))
+        const table = createAtomTable(placed.count)
+        paintPlaced(table, placed, placements, paintOf(shown, structure, placements, options.colorBy, options.burial, buriedIn(structure)))
 
         // A ray picks the atom whose sphere it enters first, among those this field was sampled from, tested in the
         // structure's own space, where the spheres are. Each field brings its own pick, so that a pointer held still is
@@ -134,8 +137,9 @@ export function ProteinField({ structureObject }: Props) {
           const cut = cutAlong(raycaster.ray, raycaster.camera)
           nearestSphere(rayInto(raycaster.ray, structureObject, local), centers, radii, cut, sphereHit)
           if (sphereHit.index < 0 || sphereHit.distance >= hit.distance) return
-          hit.atom = shown.rows[sphereHit.index]
+          hit.atom = shown.rows[shownIndex ? shownIndex[sphereHit.index] : sphereHit.index]
           hit.distance = sphereHit.distance
+          hit.piece = pieces ? pieces[sphereHit.index] : 0
         }
 
         discard(target)
@@ -149,9 +153,9 @@ export function ProteinField({ structureObject }: Props) {
         box.visible = true
         // The cloud reaches no farther from the structure's centre than the box's corners
         setDrawnReach(reachOf(middle, extent.length()))
-        target.field = { table, structure, shown, unregister: useStore.getState().registerPick(pick) }
+        target.field = { table, structure, shown, placed, placements, unregister: useStore.getState().registerPick(pick) }
         console.info(
-          `PDBSplat: field of ${shown.count} atoms at ${field.spacing.toFixed(2)} Å: ` +
+          `PDBSplat: field of ${placed.count} atoms at ${field.spacing.toFixed(2)} Å: ` +
             `${nx}×${ny}×${nz} points, in ${Math.round(milliseconds)} ms`,
         )
       },
@@ -162,14 +166,14 @@ export function ProteinField({ structureObject }: Props) {
     return () => {
       if (useStore.getState().options.models !== 'play') request.cancel()
     }
-  }, [structureObject, structure, shown, scale, resolution])
+  }, [structureObject, structure, shown, placements, scale, resolution])
 
   // A new colouring or Burial, or the burial landing, repaints the table the march reads, without sampling again
   useEffect(() => {
     const field = drawn.current?.field
     if (!field) return
     const own = field.structure === useStore.getState().structure ? buried : null
-    paintAtomTable(field.table, paintOf(field.shown, field.structure, colorBy, burial, own))
+    paintPlaced(field.table, field.placed, field.placements, paintOf(field.shown, field.structure, field.placements, colorBy, burial, own))
   }, [colorBy, burial, buried])
 
   return null
@@ -179,6 +183,7 @@ export function ProteinField({ structureObject }: Props) {
 function paintOf(
   shown: ShownAtoms,
   structure: Structure,
+  placements: Placements,
   colorBy: ColorBy,
   burial: number,
   buried: Float32Array | null,
@@ -196,7 +201,24 @@ function paintOf(
     modelCount: 1,
     conformations: 'first',
     layered: false,
+    placements,
   }
+}
+
+// Paints the table by the placed atoms: each from its shown atom's paint, and under Colour by chain in its piece's hue
+function paintPlaced(table: AtomTable, { shownIndex, pieces, count }: PlacedAtoms, placements: Placements, inputs: TablePaint) {
+  if (!shownIndex || !pieces) {
+    paintAtomTable(table, inputs)
+    return
+  }
+  const bytes = new Uint8ClampedArray(inputs.shown.count * 4)
+  paintAtoms(bytes, inputs)
+  const recolors = inputs.colorBy === 'chain' ? pieceRecolors(inputs.structure, inputs.shown, placements) : null
+  for (let k = 0; k < count; k++) {
+    for (let c = 0; c < 4; c++) table.bytes[k * 4 + c] = bytes[shownIndex[k] * 4 + c]
+    if (recolors) recolorAt(table.bytes, k * 4, recolors, pieces[k])
+  }
+  table.texture.needsUpdate = true
 }
 
 // Takes the field out of the box, which hides until the next one lands, and frees what the field brought

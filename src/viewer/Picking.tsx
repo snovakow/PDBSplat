@@ -25,7 +25,7 @@ export function Picking({ structureObject }: Props) {
     const { hover, pick } = useStore.getState()
     const raycaster = new Raycaster()
     const coords = new Vector2()
-    const hit: PickHit = { atom: null, distance: Infinity }
+    const hit: PickHit = { atom: null, distance: Infinity, piece: 0 }
     // The pointer as the listeners last heard it: whether it's over the canvas with no button held, where, in CSS
     // pixels from the canvas's top left, and whether it has moved since the last hover test. Then where a press of the
     // main button began, in the page's CSS pixels, while it's held
@@ -43,6 +43,7 @@ export function Picking({ structureObject }: Props) {
       raycaster.setFromCamera(coords, get().camera)
       hit.atom = null
       hit.distance = Infinity
+      hit.piece = 0
       for (const test of useStore.getState().picks) test(raycaster, hit)
       return hit.atom
     }
@@ -58,7 +59,7 @@ export function Picking({ structureObject }: Props) {
       last.picks = picks
       last.view.copy(view)
       last.placed.copy(placed)
-      hover(atomAt(pointer.x, pointer.y))
+      hover(atomAt(pointer.x, pointer.y), hit.piece)
     }
 
     const onMove = (event: PointerEvent) => {
@@ -93,7 +94,7 @@ export function Picking({ structureObject }: Props) {
       const bounds = canvas.getBoundingClientRect()
       pointer.x = event.clientX - bounds.left
       pointer.y = event.clientY - bounds.top
-      pick(atomAt(pointer.x, pointer.y))
+      pick(atomAt(pointer.x, pointer.y), hit.piece)
       // A mouse is still over what it clicked, so the label comes back at once; a finger has lifted away
       if (event.pointerType !== 'touch') {
         pointer.over = true

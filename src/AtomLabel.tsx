@@ -15,10 +15,12 @@ import { useStore } from './store.ts'
 const pointerGap = 14
 
 // The atom under the pointer, named in a label beside it: its name and element, and its alternate ID if it has one;
-// its residue with any insertion code, its chain, and its model when the entry has more than one; its B-factor, and its
-// occupancy when the atom is only partly there
+// its residue with any insertion code, its chain, or the copy of its chain an assembly places, and its model when the
+// entry has more than one; its B-factor, and its occupancy when the atom is only partly there
 export function AtomLabel() {
   const atom = useStore((s) => s.hovered)
+  // The chain the atom is in, or the copy of it its piece is, as the RCSB's assembly files name it
+  const copy = useStore((s) => (s.hoveredPiece > 0 ? (s.placements.pieces.names[s.hoveredPiece] ?? null) : null))
   const structure = useStore((s) => s.structure)
   const manyModels = useStore((s) => s.models.length > 1)
   const label = useRef<HTMLDivElement>(null)
@@ -41,7 +43,7 @@ export function AtomLabel() {
 
   const residue = atom === null ? 0 : structure.atoms.residue[atom]
   const altLoc = atom === null ? '' : altLocOf(structure, atom)
-  const chain = atom === null ? '' : structure.chains.name[chainOf(structure, atom)]
+  const chain = atom === null ? '' : (copy ?? structure.chains.name[chainOf(structure, atom)])
   const occupancy = atom === null ? 1 : structure.atoms.occupancy[atom]
   return (
     <div ref={label} className="atom-label" hidden={atom === null}>

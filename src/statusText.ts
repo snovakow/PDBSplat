@@ -1,5 +1,6 @@
 // What the panel's Status reads: while an entry loads, how much of its compressed file has come of the whole and how
-// many atoms have been read; once it's ready, whether its burial is still being worked out; or why the load failed
+// many atoms have been read; once it's ready, whether its burial is still being worked out, or the style it's too large
+// to be drawn in; or why the load failed
 import type { Burial } from './pdb/burial.ts'
 import type { LoadProgress } from './pdb/entryLoad.ts'
 import type { Status } from './store.ts'
@@ -15,8 +16,9 @@ export function statusText(state: {
   error: string | null
   progress: LoadProgress | null
   burial: Burial | null
+  tooLarge: string | null
 }): string {
-  const { status, error, progress, burial } = state
+  const { status, error, progress, burial, tooLarge } = state
   if (error !== null) return error
   if (status === 'loading') {
     if (!progress) return 'Loading…'
@@ -24,6 +26,9 @@ export function statusText(state: {
     if (progress.total === null) return atoms ? `Loading, ${atoms}` : 'Loading…'
     return `${sizes(progress.received, progress.total)}${atoms ? `, ${atoms}` : ''}`
   }
-  if (status === 'ready') return burial ? 'Ready' : 'Ready, burial to come'
+  if (status === 'ready') {
+    if (tooLarge !== null) return `Too large for the ${tooLarge}`
+    return burial ? 'Ready' : 'Ready, burial to come'
+  }
   return ''
 }

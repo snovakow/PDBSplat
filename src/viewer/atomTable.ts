@@ -3,6 +3,7 @@ import { dot, int, ivec2, round, vec3 } from 'three/tsl'
 import type { Node, TextureNode } from 'three/webgpu'
 import type { ColorBy, Conformations, Focus } from '../options.ts'
 import { layerOfAlpha } from '../pdb/merge.ts'
+import type { Placements } from '../pdb/placements.ts'
 import type { ShownAtoms, Structure } from '../pdb/structure.ts'
 import { atomColoring } from './atomColors.ts'
 import { focusTest } from './focus.ts'
@@ -44,6 +45,8 @@ export interface TablePaint {
   modelCount: number
   conformations: Conformations
   layered: boolean
+  // The placements drawn, among whose copies the ligands' Focus finds its binding site
+  placements: Placements
 }
 
 // The table is as wide as the square root of the atom count rounded up, and as tall as it then needs; an empty one
@@ -72,7 +75,7 @@ const color = new Color()
 // What fades the atoms: the paint's inputs their alphas follow
 export type AlphaInputs = Pick<
   TablePaint,
-  'shown' | 'structure' | 'focus' | 'picked' | 'fade' | 'model' | 'modelCount' | 'conformations' | 'layered'
+  'shown' | 'structure' | 'focus' | 'picked' | 'fade' | 'model' | 'modelCount' | 'conformations' | 'layered' | 'placements'
 >
 
 // Each atom's alpha, by its row, as a byte before it's clamped and rounded: from what fades it. An atom in focus has a
@@ -82,8 +85,8 @@ export type AlphaInputs = Pick<
 // one of several conformations keeps its occupancy's share while they're all drawn. Only an alternate's occupancy
 // fades it: an atom without one may be given less than 1, and is still drawn whole. Opacity acts through the shading's
 // uniform, so it isn't here
-function alphaOf({ structure, focus, picked, fade, model, modelCount, conformations, layered }: AlphaInputs) {
-  const inFocus = focusTest(structure, focus, picked)
+function alphaOf({ structure, focus, picked, fade, model, modelCount, conformations, layered, placements }: AlphaInputs) {
+  const inFocus = focusTest(structure, focus, picked, placements)
   const modelShare = model === null && !layered ? 1 / Math.sqrt(modelCount) : 1
   const { altLoc, occupancy } = structure.atoms
   return (atom: number) => {
@@ -124,7 +127,8 @@ function sameBesideFade(a: AlphaInputs, b: AlphaInputs) {
     a.model === b.model &&
     a.modelCount === b.modelCount &&
     a.conformations === b.conformations &&
-    a.layered === b.layered
+    a.layered === b.layered &&
+    a.placements === b.placements
   )
 }
 
@@ -142,7 +146,7 @@ function fadedLayer({ fade, model, modelCount, layered }: AlphaInputs) {
 export function shownLayers(inputs: AlphaInputs): Uint8Array | null {
   if (!inputs.structure.whole) return null
   const last = layersFound.get(inputs.shown)
-  const { structure, focus, picked, conformations } = inputs
+  const { structure, focus, picked, conformations, placements } = inputs
   const alternatesWhole = conformations === 'first' || structure.tallies.alternates === 0
   if (last && sameBesideFade(last.inputs, inputs)) {
     // A new Fade moves no atom between layers where the atoms out of focus stay in the layer they were in, as they do
@@ -154,7 +158,7 @@ export function shownLayers(inputs: AlphaInputs): Uint8Array | null {
     }
   }
   // With every atom in focus and no alternate drawn in part, every atom has the same alpha, and no pass is needed
-  if (!focusTest(structure, focus, picked) && alternatesWhole) {
+  if (!focusTest(structure, focus, picked, placements) && alternatesWhole) {
     layersFound.set(inputs.shown, { inputs, layers: null })
     return null
   }

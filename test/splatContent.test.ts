@@ -4,6 +4,7 @@ import { Group } from 'three'
 import { defaultOptions } from '../src/options.ts'
 import { vdwRadii } from '../src/pdb/elements.ts'
 import { hiddenLayer, mergeLevels, partLayer, wholeLayer } from '../src/pdb/merge.ts'
+import { plainPlacements } from '../src/pdb/placements.ts'
 import { chainOf, StructureBuilder, type AtomRecord, type ShownAtoms, type ShownChoice, type Structure } from '../src/pdb/structure.ts'
 import { shownAtoms } from '../src/store.ts'
 import { paintAtoms, paintMerged, type TablePaint } from '../src/viewer/atomTable.ts'
@@ -122,6 +123,7 @@ function inputsOf(structure: Structure) {
     modelCount: structure.models.length,
     conformations: options.conformations,
     layered: true,
+    placements: plainPlacements(structure),
   }
   return { shown, choice, merged, paint }
 }
@@ -204,6 +206,29 @@ void test('content grown batch by batch is the content built whole, but for sphe
         assert.ok(reach <= spheres[at + 3], `${size}: level ${level} instance ${i} of piece ${piece}`)
       }
     }
+  }
+})
+
+void test("each batch's paint goes on from the atoms painted before, though each snapshot has plain placements of its own", () => {
+  const snapshots = arriving(entryAtoms(), 200)
+  assert.ok(snapshots.length > 3)
+  const first = inputsOf(snapshots[0])
+  const content = new SplatContent(snapshots[0], first.shown, first.choice, 'auto', shape, vdwRadii(snapshots[0].elements), new Group(), () => () => undefined)
+  let painted = 0
+  let before = first.paint
+  for (const structure of snapshots) {
+    const { shown, merged, paint } = inputsOf(structure)
+    if (structure !== snapshots[0]) assert.notEqual(paint.placements, before.placements)
+    before = paint
+    assert.ok(content.grow(structure, shown, merged, [0, 0, 0], slots))
+    // Only the pieces of the atoms this batch adds are repainted, not those painted already
+    const added = new Set<number>()
+    for (let i = painted; i < shown.count; i++) added.add(chainOf(structure, shown.rows[i]) + 1)
+    const repainted = new Set<number>()
+    while (!content.paintedFrom(paint)) content.paintOnward(paint, (piece) => repainted.add(piece))
+    const inOrder = (pieces: Set<number>) => [...pieces].sort((a, b) => a - b)
+    assert.deepEqual(inOrder(repainted), inOrder(added), `batch to ${shown.count} atoms`)
+    painted = shown.count
   }
 })
 

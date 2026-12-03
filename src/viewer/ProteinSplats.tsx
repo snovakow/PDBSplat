@@ -4,6 +4,7 @@ import { AdditiveBlending, Matrix4, Mesh, PerspectiveCamera, Vector3, type Objec
 import { NodeMaterial } from 'three/webgpu'
 import { useShallow } from 'zustand/react/shallow'
 import { vdwRadii } from '../pdb/elements.ts'
+import { copiesOf } from '../pdb/placements.ts'
 import { sameChoice } from '../pdb/structure.ts'
 import { chosenAtoms, entryHolds, shownAtoms, shownChoice, shownModel, useStore } from '../store.ts'
 import { shownLayers, type TablePaint } from './atomTable.ts'
@@ -14,7 +15,7 @@ import type { AtomShape } from './ellipsoids.ts'
 import { pickedKey } from './focus.ts'
 import { levels, quadBudgets, type Level } from './levels.ts'
 import { setDrawnReach } from './nearPlane.ts'
-import { pieceCount, PieceTable, planesSize, sidePlanes, viewMargin } from './pieces.ts'
+import { PieceTable, planesSize, sidePlanes, viewMargin } from './pieces.ts'
 import { layerNodes, softColor, type Layer } from './shading.ts'
 import { buildsMerged, builtLevels, fittingLevels, poolSize, SplatContent } from './splatContent.ts'
 import {
@@ -120,7 +121,10 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
   const shownNow = useStore(shownAtoms)
   const choice = useStore(useShallow(shownChoice))
   const merged = useStore((s) => s.merged)
-  const drawsMerged = buildsMerged(detail, structure)
+  // Where the pieces are placed, and how many times a chain is at most, which the pools are sized by
+  const placements = useStore((s) => s.placements)
+  const copies = copiesOf(placements)
+  const drawsMerged = buildsMerged(detail, structure, copies)
   // The atoms drawn: those shown, or where a merged level is built, those the loader's latest merge was made for while
   // the merge for the choice shown is on its way, so that what's drawn moves on with each merge that lands, however
   // long each takes, as the models playing ask
@@ -143,6 +147,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
         modelCount: s.models.length,
         conformations: drawnChoice.conformations,
         layered: compositeOf(s.options) === 'layered',
+        placements: s.placements,
       }),
     ),
   )
@@ -159,12 +164,13 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
           modelCount: s.models.length,
           conformations: s.options.conformations,
           layered: compositeOf(s.options) === 'layered',
+          placements: s.placements,
         })
       : null,
   )
   // The entry every snapshot of it names as it arrives, which what's kept for it while it's shown is kept by
   const entryOf = structure.arrival ?? structure
-  const fitting = fittingLevels(shown.count, merged, structure)
+  const fitting = fittingLevels(shown.count, merged, structure, copies)
   const stage = useRef<Stage | null>(null)
   const content = useRef<SplatContent | null>(null)
   // A giant's next content, built in steps while the one before it is drawn
@@ -196,7 +202,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
       entry: entryOf,
       pools: levels.map(() => null),
       filledFrom: levels.map(() => null),
-      table: new PieceTable(pieceCount(structureNow())),
+      table: new PieceTable(structureNow().chains.count + 1),
     }
     readPieceTable(entry.table)
     stage.current = entry
@@ -234,20 +240,21 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
     if (!places && drawsMerged) return
 
     const shape: AtomShape = { scale, thermal, ellipsoids }
-    if (structure.whole) resizePools(entry, structure, places, meshes.current)
-    const slots = (level: Level) => entry.pools[levels.indexOf(level)]?.capacity ?? poolSize(structure, level, places)
+    if (structure.whole) resizePools(entry, structure, places, meshes.current, copies)
+    const slots = (level: Level) => entry.pools[levels.indexOf(level)]?.capacity ?? poolSize(structure, level, places, copies)
     const previous = content.current
     let current = previous
     let changed: number[] | null
     const stepped = structure.whole && shown.count > steppedAtoms
     const made = () => {
       const radii = vdwRadii(structure.elements)
-      return new SplatContent(structure, shown, drawnChoice, detail, shape, radii, structureObject, () => () => undefined)
+      return new SplatContent(structure, shown, drawnChoice, detail, shape, radii, structureObject, () => () => undefined, placements)
     }
-    if (current && places && !stepped && current.relayers(structure, shown, drawnChoice, detail, shape, places, structureObject)) {
+    const placed = current?.placedBy(placements) ?? false
+    if (current && placed && places && !stepped && current.relayers(structure, shown, drawnChoice, detail, shape, places, structureObject)) {
       // Blobs merged again for new layers are taken in place, the chains they touch worked out again
       changed = current.relayer(places, centreNow(), slots)
-    } else if (current?.growsInto(structure, drawnChoice, detail, shape, places, structureObject)) {
+    } else if (placed && current?.growsInto(structure, drawnChoice, detail, shape, places, structureObject)) {
       changed = current.grow(structure, shown, places, centreNow(), slots)
     } else if (stepped) {
       build.current = new ContentBuild(made(), structure, shown, places, centreNow(), slots)
@@ -262,14 +269,14 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
       return
     }
     if (previous && previous !== current) adoptNow(current, previous)
-    roomForPieces(entry, pieceCount(structure))
+    roomForPieces(entry, current.pieceTotal)
     entry.pools.forEach((pool, level) => {
       if (pool && entry.filledFrom[level] === current) for (const piece of changed) pool.hide(piece)
     })
     paintNow(current, entry)
     setDrawnReach(current.reachOnward() ?? current.reach)
     frames.current.stale = true
-  }, [structureObject, structure, shown, drawnChoice, drawsMerged, merged, scale, thermal, ellipsoids, detail])
+  }, [structureObject, structure, shown, drawnChoice, drawsMerged, merged, scale, thermal, ellipsoids, detail, placements, copies])
 
   // What's drawn goes with the component. The pointer's ray is tested against whatever content is drawn
   useEffect(() => {
@@ -291,11 +298,11 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
     if (entry?.entry !== entryOf) return undefined
     const layered = composite === 'layered'
     const latest = structureNow()
-    const built = builtLevels(detail, latest)
+    const built = builtLevels(detail, latest, copies)
     const made = levels.map((level, index) => {
       const levelMeshes: Mesh<Pool['geometry'], NodeMaterial>[] = []
       if (!built.includes(level) || (detail !== 'auto' && fitting[index] !== '1')) return levelMeshes
-      const pool = (entry.pools[index] ??= createPool(poolSize(latest, level, mergedNow()), entry.table.capacity))
+      const pool = (entry.pools[index] ??= createPool(poolSize(latest, level, mergedNow(), copies), entry.table.capacity))
       const add = () => {
         const material = new NodeMaterial()
         material.vertexNode = ellipsoidVertex
@@ -363,7 +370,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
       }
       meshes.current = []
     }
-  }, [structureObject, entryOf, detail, composite, solids, ghosts, backShell, fitting])
+  }, [structureObject, entryOf, detail, composite, solids, ghosts, backShell, fitting, copies])
 
   // A new colouring, Burial, Focus, Fade or pick repaints the ellipsoids, in place, a step now and the rest in the
   // frames that follow
@@ -386,7 +393,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
       if (result !== 'going') build.current = null
       if (result === 'done') {
         replaceContent(content, pending.content)
-        roomForPieces(entry, pieceCount(pending.content.structure))
+        roomForPieces(entry, pending.content.pieceTotal)
         setDrawnReach(pending.content.reachOnward() ?? pending.content.reach)
         frames.current.stale = true
       }

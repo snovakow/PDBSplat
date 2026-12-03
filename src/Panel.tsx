@@ -2,10 +2,12 @@ import { button, folder, LevaInputs, useControls } from 'leva'
 import { useEffect } from 'react'
 import { atomText } from './atomText.ts'
 import { optionKeys, viewOptions, type Folder, type ViewOptions } from './options.ts'
+import { assemblyChoices } from './pdb/placements.ts'
+import type { Structure } from './pdb/structure.ts'
 import { presetList, presets, withPreset } from './presets.ts'
 import { optionShows } from './shownOptions.ts'
 import { statusText } from './statusText.ts'
-import { entryHolds, examples, firstEntry, shownAtoms, useStore } from './store.ts'
+import { entryHolds, examples, firstEntry, shownAtoms, tooLargeStyle, useStore } from './store.ts'
 import { styles } from './viewer/styles.ts'
 
 // Each example as the panel lists it, such as "1BNA B-DNA"
@@ -13,6 +15,27 @@ const exampleOptions = Object.fromEntries(examples.map((example) => [`${example.
 
 // The styles by their labels in the panel
 const styleOptions = Object.fromEntries(styles.map((style) => [style.label, style.id]))
+
+// The Assembly list's choices for an entry, each assembly by its label and ID, after the asymmetric unit, which every
+// entry has, the same object for each entry's assemblies
+const assemblyLists = new WeakMap<Structure['assemblies'], Record<string, string>>()
+function assemblyOptions(structure: Structure) {
+  let list = assemblyLists.get(structure.assemblies)
+  if (!list) {
+    list = { 'asymmetric unit': viewOptions.assembly.default }
+    for (const choice of assemblyChoices(structure)) list[choice.label] = choice.id
+    assemblyLists.set(structure.assemblies, list)
+  }
+  return list
+}
+
+// The options as the controls built from the table show them: all but those whose choices follow the entry, which
+// have controls of their own
+function tableValues(options: ViewOptions): PanelValues {
+  const values: PanelValues = { ...options }
+  for (const key of optionKeys) if (viewOptions[key].kind === 'entry') delete values[key]
+  return values
+}
 
 // What the controls below the Preset list can be set to: the options, by their keys, which leva's own types can't see
 // inside folders built from the table, and the panel's own fields
@@ -68,11 +91,19 @@ export function Panel({ forceWebGL, setForceWebGL, renderer }: PanelProps) {
   )
   const id = useStore((s) => s.id)
   const title = useStore((s) => s.title)
-  // The latest load's state, how far it has come and whether the entry's burial has landed, as one line of text
-  const status = useStore(statusText)
+  // The latest load's state, how far it has come and whether the entry's burial has landed, or the style it's too large
+  // for, as one line of text
+  const status = useStore((s) =>
+    statusText({ status: s.status, error: s.error, progress: s.progress, burial: s.burial, tooLarge: tooLargeStyle(s) }),
+  )
   const shown = useStore((s) => shownAtoms(s).count)
-  // The picked atom named, which stands as an entry's later batches arrive
-  const picked = useStore((s) => (s.picked === null ? '' : atomText(s.structure, s.picked, s.models.length > 1)))
+  // The picked atom named, by the copy it's in where an assembly places it, which stands as an entry's later batches
+  // arrive
+  const picked = useStore((s) =>
+    s.picked === null
+      ? ''
+      : atomText(s.structure, s.picked, s.models.length > 1, s.pickedPiece > 0 ? (s.placements.pieces.names[s.pickedPiece] ?? null) : null),
+  )
 
   const [, set]: PanelControls = useControls(() => {
     const { load, setOptions } = useStore.getState()
@@ -99,9 +130,13 @@ export function Panel({ forceWebGL, setForceWebGL, renderer }: PanelProps) {
       if (entry.kind === 'choice') return { ...common, options: entry.choices, value: entry.default }
       return { ...common, options: styleOptions, value: entry.default }
     }
-    // A folder's controls, in the table's order
+    // A folder's controls, in the table's order, but for those whose choices follow the entry, which are built below
     const controls = (name: Folder) =>
-      Object.fromEntries(optionKeys.filter((option) => viewOptions[option].folder === name).map((option) => [option, control(option)]))
+      Object.fromEntries(
+        optionKeys
+          .filter((option) => viewOptions[option].folder === name && viewOptions[option].kind !== 'entry')
+          .map((option) => [option, control(option)]),
+      )
 
     return {
       example: {
@@ -141,14 +176,41 @@ export function Panel({ forceWebGL, setForceWebGL, renderer }: PanelProps) {
     }
   })
 
+  // The Assembly list, in controls of its own, as its choices are the entry's: built again as they change, the way the
+  // Preset list is, which gives it the entry's choices and leaves what it reads to the effect below. It sits at the
+  // top of the Atoms folder, which it joins, and shows only while the entry has an assembly to offer
+  const assemblies = useStore((s) => assemblyOptions(s.structure))
+  const [, setAssembly] = useControls(
+    'Atoms',
+    () => ({
+      assembly: {
+        label: viewOptions.assembly.label,
+        options: assemblies,
+        value: useStore.getState().options.assembly,
+        order: -1,
+        render: () => {
+          const state = useStore.getState()
+          return optionShows('assembly', state.options, entryHolds(state))
+        },
+        onChange: (choice: string, _path: string, { initial, fromPanel }: { initial: boolean; fromPanel: boolean }) => {
+          if (initial || !fromPanel) return
+          useStore.getState().setOptions({ assembly: choice })
+        },
+      },
+    }),
+    { collapsed: true },
+    [assemblies],
+  )
+
   // The controls show the options, so that a preset moves every control it sets, and the Preset list names the preset
   // they're of for the entry, or reads custom, which it lists by now. Each control the options move tells the store
   // its value, which it already has. Setting them also has leva test again which controls show, against the options
   // and the entry as they now are
   useEffect(() => {
     setPreset({ preset: presetList(options, held).reads })
-    set(options)
-  }, [setPreset, set, options, held])
+    setAssembly({ assembly: options.assembly })
+    set(tableValues(options))
+  }, [setPreset, setAssembly, set, options, held])
 
   // Once an entry has loaded, the ID field shows it, and so does the example list if it's one of the examples
   useEffect(() => {

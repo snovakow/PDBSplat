@@ -7,7 +7,9 @@ import type { Burial } from './pdb/burial.ts'
 import type { LoadProgress } from './pdb/entryLoad.ts'
 import { fetchEntry, isAbort, mergeEntry, settleMerges, type Entry, type Loaded } from './pdb/fetchEntry.ts'
 import { remergeChanged, type MergedLevels } from './pdb/merge.ts'
+import { assemblyChoices, placedBounds, placementsFor, type Placements } from './pdb/placements.ts'
 import {
+  defaultAtoms,
   emptyStructure,
   modelOf,
   roomToGrow,
@@ -19,6 +21,7 @@ import {
   type Structure,
 } from './pdb/structure.ts'
 import { hasLigands } from './viewer/focus.ts'
+import { tooManyPlaced } from './viewer/placedAtoms.ts'
 
 // How many atoms the chains a change of layers touches may hold for their blobs to be merged again on the page itself,
 // rather than by the loader's worker: a few hundredths of a second's work, as the chains of every example up to the
@@ -172,6 +175,16 @@ export function shownAtoms(state: Pick<State, 'structure' | 'options' | 'models'
   return shown
 }
 
+// The style the entry is too large to be drawn in, which Status names: the surface or the field, where more atoms are
+// placed than either is made from, or null
+export function tooLargeStyle(
+  state: Pick<State, 'structure' | 'options' | 'models' | 'model' | 'placements'>,
+): 'surface' | 'field' | null {
+  const { style } = state.options
+  if (style !== 'surface' && style !== 'field') return null
+  return tooManyPlaced(state.structure, shownAtoms(state), state.placements) ? style : null
+}
+
 // The atoms a choice other than the one shown chooses, as the blobs the loader last merged may have been merged for
 // while a newer choice's are on their way
 export function chosenAtoms(structure: Structure, choice: ShownChoice): ShownAtoms {
@@ -182,21 +195,24 @@ export function chosenAtoms(structure: Structure, choice: ShownChoice): ShownAto
   return shown
 }
 
-// What the entry was last found to hold, so that the same object comes back while its structure stands, or while what
-// it holds does
-let lastHeld: { structure: Structure; holds: EntryHolds } | null = null
+// What the entry was last found to hold, so that the same object comes back while its structure and placements stand,
+// or while what it holds does
+let lastHeld: { structure: Structure; placements: Placements; holds: EntryHolds } | null = null
 
-// What the entry holds that a control acts on: more than one model, atoms recorded in alternate positions, waters,
-// hydrogens, and ligands, as its structure counted them. Before an entry loads it holds none of them
-export function entryHolds({ structure }: Pick<State, 'structure'>): EntryHolds {
-  if (lastHeld && lastHeld.structure === structure) return lastHeld.holds
+// What the entry holds that a control acts on: more than one model, atoms recorded in alternate positions, waters and
+// hydrogens, as its structure counted them; ligands among the atoms its placements place; and assemblies that draw a
+// picture of their own, which its file defines and a structure holds once all of it has arrived. Before an entry loads
+// it holds none of them
+export function entryHolds({ structure, placements }: Pick<State, 'structure' | 'placements'>): EntryHolds {
+  if (lastHeld && lastHeld.structure === structure && lastHeld.placements === placements) return lastHeld.holds
   const { tallies } = structure
   const holds: EntryHolds = {
     models: structure.models.length > 1,
     alternates: tallies.alternates > 0,
     waters: tallies.waters > 0,
     hydrogens: tallies.hydrogens > 0,
-    ligands: hasLigands(structure),
+    ligands: hasLigands(structure, placements),
+    assemblies: assemblyChoices(structure).length > 0,
   }
   // A later snapshot of an entry as it arrives mostly holds what the one before did, which then comes back as it was
   const held = structure.arrival !== null && lastHeld?.structure.arrival === structure.arrival ? lastHeld.holds : undefined
@@ -206,16 +222,19 @@ export function entryHolds({ structure }: Pick<State, 'structure'>): EntryHolds 
     held.alternates === holds.alternates &&
     held.waters === holds.waters &&
     held.hydrogens === holds.hydrogens &&
-    held.ligands === holds.ligands
+    held.ligands === holds.ligands &&
+    held.assemblies === holds.assemblies
   const kept = same ? held : holds
-  lastHeld = { structure, holds: kept }
+  lastHeld = { structure, placements, holds: kept }
   return kept
 }
 
-// The nearest atom a ray has met so far, by its row, and how far along the ray, or null and Infinity before any
+// The nearest atom a ray has met so far, by its row, how far along the ray, or null and Infinity before any, and the
+// piece it was met in where the entry's placements aren't the plain entry's, or 0
 export interface PickHit {
   atom: number | null
   distance: number
+  piece: number
 }
 
 // A drawing component's test of a ray against the atoms it draws, which writes its nearest hit into hit when that's
@@ -233,8 +252,12 @@ interface State {
   model: number
   // Moves playback on to the next model, and from the last back to the first
   nextModel: () => void
-  // The entry's bounds, as far as it has arrived and exactly once it has
+  // The bounds of what's drawn: the entry's own, as far as it has arrived and exactly once it has, or those of the
+  // copies its placements place, which the view is framed by; and the entry's own
   bounds: StructureBounds
+  entryBounds: StructureBounds
+  // Where the entry's pieces are placed: the plain entry's chains where they stand, or an assembly Assembly chooses
+  placements: Placements
   // The latest load, and its message if it failed, and how far it has come while it's under way
   status: Status
   error: string | null
@@ -247,11 +270,14 @@ interface State {
   burial: Burial | null
   options: ViewOptions
   setOptions: (changes: Partial<ViewOptions>) => void
-  // The atom under the pointer and the one last clicked, both by their rows in the shown entry, which a new entry clears
+  // The atom under the pointer and the one last clicked, both by their rows in the shown entry, which a new entry
+  // clears, with the pieces they're in where those are placed, or 0
   hovered: number | null
   picked: number | null
-  hover: (atom: number | null) => void
-  pick: (atom: number | null) => void
+  hoveredPiece: number
+  pickedPiece: number
+  hover: (atom: number | null, piece?: number) => void
+  pick: (atom: number | null, piece?: number) => void
   // A pick for each drawing component's atoms while they're drawn, which the pointer's ray is tested against
   picks: readonly PickTest[]
   // Adds a pick, and returns what removes it
@@ -261,12 +287,24 @@ interface State {
 // Each load's number, so that a superseded load's progress, which may still be on its way, changes nothing
 let loads = 0
 
+// The placements an Assembly choice draws for a structure, and the bounds of what they draw: the entry's own for the
+// plain entry's, and otherwise those of the copies of its atoms at their defaults
+function placedState(structure: Structure, assembly: string, entryBounds: StructureBounds) {
+  const placements = placementsFor(structure, assembly)
+  const bounds = placements.plain ? entryBounds : placedBounds(structure, defaultAtoms(structure), placements)
+  return { placements, bounds }
+}
+
 // The store's entry once a load has given it, whole or as far as it has arrived. A later batch of the entry shown keeps
-// the model played, the atoms hovered and picked, and the burial; any other entry starts on its first model with none.
-// The entry already shown, as the load's end gives the last batch again, keeps the blobs merged for it since
+// the model played, the atoms hovered and picked, the burial and the assembly; any other entry starts on its first
+// model with none, on its asymmetric unit. The entry already shown, as the load's end gives the last batch again, keeps
+// the blobs merged for it since, and its placements
 function arrivedState(state: State, { entry, merged, bounds, burial }: Loaded): Partial<State> {
   const { models } = entry
   const grown = entry.arrival !== null && state.structure.arrival === entry.arrival
+  const assembly = grown || state.structure === entry ? state.options.assembly : ''
+  const placed =
+    state.structure === entry && state.entryBounds === bounds ? { placements: state.placements, bounds: state.bounds } : placedState(entry, assembly, bounds)
   return {
     id: entry.id,
     title: entry.title,
@@ -274,9 +312,11 @@ function arrivedState(state: State, { entry, merged, bounds, burial }: Loaded): 
     models,
     model: grown && models.includes(state.model) ? state.model : (models[0] ?? 0),
     merged: state.structure === entry && state.merged ? state.merged : merged,
-    bounds,
+    entryBounds: bounds,
+    ...placed,
     burial: grown ? (state.burial ?? burial) : burial,
-    ...(grown ? {} : { hovered: null, picked: null }),
+    ...(grown ? {} : { hovered: null, picked: null, hoveredPiece: 0, pickedPiece: 0 }),
+    ...(assembly === state.options.assembly ? {} : { options: { ...state.options, assembly } }),
   }
 }
 
@@ -285,6 +325,8 @@ export const useStore = create<State>()((set, get) => ({
   title: '',
   structure: emptyStructure,
   bounds: noBounds,
+  entryBounds: noBounds,
+  placements: placementsFor(emptyStructure, ''),
   models: [],
   model: 0,
   status: 'idle',
@@ -295,12 +337,17 @@ export const useStore = create<State>()((set, get) => ({
   options: openingOptions(reducedMotion),
   hovered: null,
   picked: null,
+  hoveredPiece: 0,
+  pickedPiece: 0,
   picks: [],
-  // Unchanged values keep the same options object, so the scene doesn't rebuild for nothing
+  // Unchanged values keep the same options object, so the scene doesn't rebuild for nothing. A new assembly places the
+  // pieces anew, and the atoms hovered and picked are no longer in the pieces they were
   setOptions: (changes) =>
     set((state) => {
       const options = { ...state.options, ...changes }
-      return shallow(options, state.options) ? state : { options }
+      if (shallow(options, state.options)) return state
+      if (options.assembly === state.options.assembly) return { options }
+      return { options, ...placedState(state.structure, options.assembly, state.entryBounds), hoveredPiece: 0, pickedPiece: 0 }
     }),
   nextModel: () =>
     set((state) => {
@@ -308,8 +355,10 @@ export const useStore = create<State>()((set, get) => ({
       const next = models[(models.indexOf(model) + 1) % models.length]
       return next === undefined || next === model ? state : { model: next }
     }),
-  hover: (hovered) => set((state) => (state.hovered === hovered ? state : { hovered })),
-  pick: (picked) => set((state) => (state.picked === picked ? state : { picked })),
+  hover: (hovered, hoveredPiece = 0) =>
+    set((state) => (state.hovered === hovered && state.hoveredPiece === hoveredPiece ? state : { hovered, hoveredPiece })),
+  pick: (picked, pickedPiece = 0) =>
+    set((state) => (state.picked === picked && state.pickedPiece === pickedPiece ? state : { picked, pickedPiece })),
   registerPick: (pick) => {
     set((state) => ({ picks: [...state.picks, pick] }))
     return () => set((state) => ({ picks: state.picks.filter((registered) => registered !== pick) }))

@@ -13,13 +13,15 @@ import { optionShows } from '../src/shownOptions.ts'
 import { compositeOf, hasGhosts, hasSolids, isBackShell, isOpaque, styleOf, styles } from '../src/viewer/styles.ts'
 
 // The presets: that each is a whole set of options the panel can show, that the page opens on one, that choosing one
-// sets its look and leaves the atoms shown and Spin as they were, that each is found from its own options, whatever
-// its hidden controls hold, and none once a control of the look moves, by the controls the panel shows for the entry,
-// that the Preset list offers custom only while it reads it, that every effect a preset turns on acts in its look,
-// and that between them they show every style and every way the renderer lays the atoms over one another
+// sets its look and leaves the assembly, the atoms shown and Spin as they were, that each is found from its own
+// options, whatever its hidden controls hold, and none once a control of the look moves, by the controls the panel
+// shows for the entry, that the Preset list offers custom only while it reads it, that every effect a preset turns on
+// acts in its look, and that between them they show every style and every way the renderer lays the atoms over one
+// another
 
-// The options a preset leaves as they are: those that choose which atoms are shown, and Spin, which moves the view
-const keptOptions: string[] = ['hydrogens', 'waters', 'models', 'conformations', 'spin']
+// The options a preset leaves as they are: Assembly, which chooses the copies drawn, those that choose which atoms are
+// shown, and Spin, which moves the view
+const keptOptions: string[] = ['assembly', 'hydrogens', 'waters', 'models', 'conformations', 'spin']
 
 void test('each preset is a whole set of options the panel can show, under a name of its own', () => {
   const names = presets.map((preset) => preset.name)
@@ -39,6 +41,8 @@ void test('each preset is a whole set of options the panel can show, under a nam
       if (entry.kind === 'switch') assert.equal(typeof value, 'boolean', where)
       if (entry.kind === 'choice') assert.ok(Object.values(entry.choices).some((choice) => choice === value), where)
       if (entry.kind === 'style') assert.ok(styles.some((style) => style.id === value), where)
+      // A choice the entry offers is never set by a preset, which holds the one every entry has
+      if (entry.kind === 'entry') assert.equal(value, entry.default, where)
     }
   }
 })
@@ -48,13 +52,21 @@ void test('the page opens on the first preset, the space-filling model, whose op
   assert.deepEqual(presets[0].options, defaultOptions)
   assert.equal(presetOf(defaultOptions, wholeEntry), presets[0])
   // And before an entry loads, when the entry holds nothing
-  const nothing: EntryHolds = { models: false, alternates: false, waters: false, hydrogens: false, ligands: false }
+  const nothing: EntryHolds = {
+    models: false,
+    alternates: false,
+    waters: false,
+    hydrogens: false,
+    ligands: false,
+    assemblies: false,
+  }
   assert.equal(presetOf(defaultOptions, nothing), presets[0])
 })
 
-void test('choosing a preset sets every option of its look, and leaves the atoms shown and Spin as they were', () => {
+void test('choosing a preset sets every option of its look, and leaves the assembly, the atoms shown and Spin as they were', () => {
   const before: ViewOptions = {
     ...defaultOptions,
+    assembly: '1',
     hydrogens: false,
     waters: true,
     models: 'all',
@@ -106,9 +118,10 @@ void test('each preset is found from its own options, whatever it keeps, and non
     const { name, options } = preset
     // So no two presets share a look, as the second would never be found
     assert.equal(presetOf(options, wholeEntry), preset, name)
-    // The atoms shown, and Spin, changed
+    // The assembly, the atoms shown, and Spin, changed
     const keptChanged: ViewOptions = {
       ...options,
+      assembly: '2',
       hydrogens: !options.hydrogens,
       waters: !options.waters,
       models: 'play',

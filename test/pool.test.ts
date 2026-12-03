@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { Group, InterleavedBufferAttribute, StaticDrawUsage, type InterleavedBuffer } from 'three'
 import { vdwRadii } from '../src/pdb/elements.ts'
 import { mergeLevels } from '../src/pdb/merge.ts'
+import { plainPlacements } from '../src/pdb/placements.ts'
 import { selectAtoms, StructureBuilder, type AtomRecord, type ShownChoice } from '../src/pdb/structure.ts'
 import type { TablePaint } from '../src/viewer/atomTable.ts'
 import {
@@ -395,6 +396,7 @@ void test("a slot holds its instance, what it grows from out of its parent, and 
     modelCount: 1,
     conformations: 'first',
     layered: true,
+    placements: plainPlacements(structure),
   })
   const byChain = paintBy('chain')
   while (!content.paintedFrom(byChain)) content.paintOnward(byChain, () => undefined)

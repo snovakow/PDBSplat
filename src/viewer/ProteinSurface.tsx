@@ -2,13 +2,15 @@ import { useEffect, useEffectEvent, useRef } from 'react'
 import { BackSide, BufferAttribute, BufferGeometry, Mesh, Ray, type Object3D, type Sphere } from 'three'
 import { MeshBasicNodeMaterial } from 'three/webgpu'
 import { vdwRadii } from '../pdb/elements.ts'
+import type { Placements } from '../pdb/placements.ts'
 import type { ShownAtoms, Structure } from '../pdb/structure.ts'
 import type { ColorBy } from '../options.ts'
 import { shownAtoms, useStore, type PickTest } from '../store.ts'
 import { requestSurface } from '../surface/surfaceWorker.ts'
-import { atomColors } from './atomColors.ts'
+import { atomColors, pieceRecolors } from './atomColors.ts'
 import { useBounds } from './bounds.ts'
 import { cutAlong, setDrawnReach } from './nearPlane.ts'
+import { placeAtoms, recolorAt, tooManyPlaced, type PlacedAtoms } from './placedAtoms.ts'
 import { rayInto } from './placement.ts'
 import { nearestSphere, type SphereHit } from './raySpheres.ts'
 import { cutMask, meshColor, samePlacement } from './shading.ts'
@@ -41,6 +43,9 @@ interface Surface {
   colors: BufferAttribute
   structure: Structure
   shown: ShownAtoms
+  // The atoms as placed, which the mesh was made from, and the placements that placed them
+  placed: PlacedAtoms
+  placements: Placements
   owners: Uint32Array
   unregister: () => void
 }
@@ -52,6 +57,7 @@ export function ProteinSurface({ structureObject }: Props) {
   const bounds = useBounds()
   const structure = useStore((s) => s.structure)
   const shown = useStore(shownAtoms)
+  const placements = useStore((s) => s.placements)
   const colorBy = useStore((s) => s.options.colorBy)
   const burial = useStore((s) => s.options.burial)
   // Each atom's burial, once the loader has worked it out
@@ -109,23 +115,19 @@ export function ProteinSurface({ structureObject }: Props) {
       surface.current = null
     }
     if (!structure.whole) return undefined
-    if (shown.count === 0) {
+    // Nothing is drawn with no atoms shown, nor with more placed than a surface is made from, as Status says
+    if (shown.count === 0 || tooManyPlaced(structure, shown, placements)) {
       if (surface.current) discard(structureObject, surface.current)
       surface.current = null
       return undefined
     }
 
-    const centers = new Float32Array(shown.count * 3)
-    const radii = new Float32Array(shown.count)
-    const { positions, element } = structure.atoms
+    const placed = placeAtoms(structure, shown, placements)
+    const { centers, shownIndex, pieces } = placed
+    const radii = new Float32Array(placed.count)
+    const { element } = structure.atoms
     const elementRadii = vdwRadii(structure.elements)
-    for (let i = 0; i < shown.count; i++) {
-      const atom = shown.rows[i]
-      centers[i * 3] = positions[atom * 3]
-      centers[i * 3 + 1] = positions[atom * 3 + 1]
-      centers[i * 3 + 2] = positions[atom * 3 + 2]
-      radii[i] = elementRadii[element[atom]] * scale
-    }
+    for (let k = 0; k < placed.count; k++) radii[k] = elementRadii[element[shown.rows[shownIndex ? shownIndex[k] : k]]] * scale
 
     // A cancelled request can still arrive, during a drag or while models play, and shows until the latest does, unless
     // its entry has gone. Results arrive in the order they were asked for, so one never replaces a newer surface
@@ -155,8 +157,9 @@ export function ProteinSurface({ structureObject }: Props) {
           const cut = cutAlong(raycaster.ray, raycaster.camera)
           nearestSphere(rayInto(raycaster.ray, structureObject, local), centers, radii, cut, sphereHit)
           if (sphereHit.index < 0 || sphereHit.distance >= hit.distance) return
-          hit.atom = shown.rows[sphereHit.index]
+          hit.atom = shown.rows[shownIndex ? shownIndex[sphereHit.index] : sphereHit.index]
           hit.distance = sphereHit.distance
+          hit.piece = pieces ? pieces[sphereHit.index] : 0
         }
 
         const next: Surface = {
@@ -167,6 +170,8 @@ export function ProteinSurface({ structureObject }: Props) {
           colors,
           structure,
           shown,
+          placed,
+          placements,
           owners: built.owners,
           unregister: useStore.getState().registerPick(pick),
         }
@@ -182,7 +187,7 @@ export function ProteinSurface({ structureObject }: Props) {
         if (bounding) setDrawnReach(reachOf(bounding))
         surface.current = next
         console.info(
-          `PDBSplat: surface of ${shown.count} atoms at ${built.spacing.toFixed(2)} Å: ` +
+          `PDBSplat: surface of ${placed.count} atoms at ${built.spacing.toFixed(2)} Å: ` +
             `${built.positions.length / 3} vertices, ${built.indices.length / 3} triangles, in ${Math.round(milliseconds)} ms`,
         )
       },
@@ -194,7 +199,7 @@ export function ProteinSurface({ structureObject }: Props) {
     return () => {
       if (useStore.getState().options.models !== 'play') request.cancel()
     }
-  }, [structureObject, structure, shown, scale, resolution])
+  }, [structureObject, structure, shown, placements, scale, resolution])
 
   // A new colouring or Burial, or the burial landing, repaints the vertices from their atoms, without meshing again
   useEffect(() => {
@@ -229,20 +234,25 @@ export function ProteinSurface({ structureObject }: Props) {
   return null
 }
 
-// Each vertex takes the colour of the atom adding the most density there, darkened by its burial once that's landed
+// Each vertex takes the colour of the atom adding the most density there, darkened by its burial once that's landed,
+// and under Colour by chain in its piece's hue
 function paint(
-  { colors, structure, shown, owners }: Surface,
+  { colors, structure, shown, placed, placements, owners }: Surface,
   colorBy: ColorBy,
   burial: number,
   buried: Float32Array | null,
 ) {
   const atomRgb = atomColors(structure, shown, colorBy, burial, buried)
+  const { shownIndex, pieces } = placed
+  const recolors = colorBy === 'chain' && !placements.plain ? pieceRecolors(structure, shown, placements) : null
   const rgb = colors.array
   for (let v = 0; v < owners.length; v++) {
-    const a = owners[v] * 3
+    const owner = owners[v]
+    const a = (shownIndex ? shownIndex[owner] : owner) * 3
     rgb[v * 3] = atomRgb[a]
     rgb[v * 3 + 1] = atomRgb[a + 1]
     rgb[v * 3 + 2] = atomRgb[a + 2]
+    if (recolors && pieces) recolorAt(rgb, v * 3, recolors, pieces[owner])
   }
   colors.needsUpdate = true
 }

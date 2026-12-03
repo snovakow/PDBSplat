@@ -1,6 +1,7 @@
 import { Color, SRGBColorSpace } from 'three'
 import { elementHex } from '../pdb/elements.ts'
 import { percentile } from '../pdb/percentile.ts'
+import { pieceRuns, type Placements } from '../pdb/placements.ts'
 import {
   chainOf,
   defaultAtoms,
@@ -127,15 +128,7 @@ function structureColor(structure: Structure, atom: number) {
 // order, so that a chain's hue never changes as more atoms arrive after it
 function chainColors(structure: Structure, shown: ShownAtoms) {
   const { chains, runs } = structure
-  const hues = new Map<string, Color>()
-  const hueOf = (name: string) => {
-    let color = hues.get(name)
-    if (!color) {
-      color = new Color().setHSL((hues.size * 0.618034) % 1, saturation, lightness)
-      hues.set(name, color)
-    }
-    return color
-  }
+  const hueOf = huesByName()
   const rows = shown.rows.subarray(0, shown.count)
   const firsts = new Float64Array(chains.count).fill(Infinity)
   for (let run = 0; run < runs.count; run++) {
@@ -148,6 +141,50 @@ function chainColors(structure: Structure, shown: ShownAtoms) {
   reached.sort((a, b) => firsts[a] - firsts[b])
   for (const chain of reached) hueOf(chains.name[chain])
   return chains.name.map(hueOf)
+}
+
+// Hues dealt by name, a golden angle apart, in the order the names are first asked for
+function huesByName() {
+  const hues = new Map<string, Color>()
+  return (name: string) => {
+    let color = hues.get(name)
+    if (!color) {
+      color = new Color().setHSL((hues.size * 0.618034) % 1, saturation, lightness)
+      hues.set(name, color)
+    }
+    return color
+  }
+}
+
+// Under Colour by chain, what takes each placed piece's paint from its chain's hue to its own: for each piece, its
+// chain's hue's red, green and blue, then its own, or null where every piece's is its chain's. The pieces take hues by
+// their names, as the chains do, in the pieces' order, those holding shown atoms first, which is the order an
+// assembly's copies come in, each copy's chains in the chains' order
+export function pieceRecolors(structure: Structure, shown: ShownAtoms, placements: Placements): Float32Array | null {
+  const chains = chainColors(structure, shown)
+  const { pieces } = placements
+  const { runs } = structure
+  const rows = shown.rows.subarray(0, shown.count)
+  const hueOf = huesByName()
+  const shows = (piece: number) => {
+    const held = pieceRuns(structure, pieces, piece)
+    for (let k = 0; k < held.length; k++) {
+      const at = lowerBound(rows, runs.firstAtom[held[k]])
+      if (at < rows.length && rows[at] < runs.firstAtom[held[k] + 1]) return true
+    }
+    return false
+  }
+  for (let piece = 1; piece <= pieces.count; piece++) if (shows(piece)) hueOf(pieces.names[piece])
+  const recolors = new Float32Array((pieces.count + 1) * 6)
+  let differs = false
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const from = chains[pieces.chain[piece]]
+    const to = hueOf(pieces.names[piece])
+    from.toArray(recolors, piece * 6)
+    to.toArray(recolors, piece * 6 + 3)
+    differs ||= !from.equals(to)
+  }
+  return differs ? recolors : null
 }
 
 interface Spread {

@@ -9,12 +9,21 @@ import {
   type Folder,
   type ViewOptions,
 } from '../src/options.ts'
-import { noBounds } from '../src/pdb/bounds.ts'
+import { noBounds, type StructureBounds } from '../src/pdb/bounds.ts'
 import type { LoadReport } from '../src/pdb/entryLoad.ts'
 import type { EntryReply } from '../src/pdb/entryWorker.ts'
 import { setWorkerMaker } from '../src/pdb/fetchEntry.ts'
 import type { MergedLevels } from '../src/pdb/merge.ts'
-import { emptyStructure, StructureBuilder, type AtomRecord, type ShownChoice, type Structure } from '../src/pdb/structure.ts'
+import { assemblyPlacements, plainPlacements, type Placements } from '../src/pdb/placements.ts'
+import {
+  emptyStructure,
+  noAssemblies,
+  StructureBuilder,
+  type Assemblies,
+  type AtomRecord,
+  type ShownChoice,
+  type Structure,
+} from '../src/pdb/structure.ts'
 import {
   entryHolds,
   examples,
@@ -51,12 +60,33 @@ const base: AtomRecord = {
   polymer: true,
 }
 
-// A structure of the atoms given, each the base atom with its changes, in order
-function structureOf(atoms: Partial<AtomRecord>[]): Structure {
+// A structure of the atoms given, each the base atom with its changes, in order, and the assemblies its file defines
+function structureOf(atoms: Partial<AtomRecord>[], assemblies: Assemblies = noAssemblies): Structure {
   const builder = new StructureBuilder()
   for (const changes of atoms) builder.add({ ...base, ...changes })
+  builder.setAssemblies(assemblies)
   return builder.finish()
 }
+
+// The identity, a half turn about z, and the same turn ten ångströms along x, as a file's operators
+const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+const halfTurn = [-1, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0]
+const shiftedTurn = [-1, 0, 0, 0, -1, 0, 0, 0, 1, 10, 0, 0]
+
+// An assembly 1 of a file, its generators' expressions applied to label chains, its operators those listed
+function assemblyOf(generators: [string, string[]][], operators: [string, number[]][] = [['1', identity], ['2', shiftedTurn]]): Assemblies {
+  return {
+    list: [{ id: '1', oligomers: 'dimeric' }],
+    generators: generators.map(([expression, labels]) => ({ assembly: '1', expression, labels })),
+    operators: operators.map(([id, matrix]) => ({ id, matrix })),
+  }
+}
+
+// Chain A copied by a half turn ten ångströms along x, which makes a dimer
+const dimer = assemblyOf([['1,2', ['A']]])
+
+// What an entry holds under its own placements, or an assembly's
+const heldBy = (structure: Structure, placements: Placements = plainPlacements(structure)) => entryHolds({ structure, placements })
 
 // A heavy atom, a hydrogen, a water, an alternate in a later conformation and an atom of the second model, the rows 0
 // to 4 of the structure they make in that order
@@ -154,17 +184,18 @@ void test('shownAtoms gives the same selection while the entry, Hydrogens, Water
   assert.equal(shownAtoms(useStore.getState()).count, 0)
 })
 
-void test('an entry holds models, alternates, waters, hydrogens and ligands by what its structure counted', () => {
+void test('an entry holds models, alternates, waters, hydrogens and assemblies by what its structure holds, and ligands by what its placements place', () => {
   const plain = structureOf([heavy])
-  assert.deepEqual(entryHolds({ structure: plain }), {
+  assert.deepEqual(heldBy(plain), {
     models: false,
     alternates: false,
     waters: false,
     hydrogens: false,
     ligands: false,
+    assemblies: false,
   })
   // Before an entry loads it holds none of them
-  assert.deepEqual(entryHolds({ structure: emptyStructure }), entryHolds({ structure: plain }))
+  assert.deepEqual(heldBy(emptyStructure), heldBy(plain))
   const atoms: Partial<AtomRecord>[] = [
     hydrogen,
     water,
@@ -173,13 +204,13 @@ void test('an entry holds models, alternates, waters, hydrogens and ligands by w
     later,
     { residueName: 'HEM', residueNumber: 142, polymer: false },
   ]
-  const full = structureOf(atoms)
-  const holds = entryHolds({ structure: full })
+  const full = structureOf(atoms, dimer)
+  const holds = heldBy(full)
   assert.deepEqual(holds, wholeEntry)
-  assert.equal(entryHolds({ structure: full }), holds)
-  assert.notEqual(entryHolds({ structure: structureOf(atoms) }), holds)
+  assert.equal(heldBy(full), holds)
+  assert.notEqual(heldBy(structureOf(atoms, dimer)), holds)
   // Each by its own atoms alone
-  const alone = (atom: Partial<AtomRecord>) => entryHolds({ structure: structureOf([atom]) })
+  const alone = (atom: Partial<AtomRecord>) => heldBy(structureOf([atom]))
   assert.equal(alone(hydrogen).hydrogens, true)
   assert.equal(alone(hydrogen).waters, false)
   assert.equal(alone(water).waters, true)
@@ -189,7 +220,50 @@ void test('an entry holds models, alternates, waters, hydrogens and ligands by w
   assert.equal(alone({ residueName: 'HEM', polymer: false }).ligands, true)
   // A ligand only in a later conformation isn't one
   assert.equal(alone({ residueName: 'HEM', polymer: false, altLoc: 'B', firstConformation: false }).ligands, false)
-  assert.equal(entryHolds({ structure: structureOf([heavy, later]) }).models, true)
+  // An assembly that leaves out the chain holding the ligand holds none, and the same object comes back for it
+  const ligandApart = structureOf([heavy, { chain: 'B', labelChain: 'B', residueName: 'HEM', polymer: false }], assemblyOf([['1', ['A']]]))
+  const proteinOnly = assemblyPlacements(ligandApart, '1')
+  assert.ok(proteinOnly)
+  assert.equal(heldBy(ligandApart).ligands, true)
+  assert.equal(heldBy(ligandApart, proteinOnly).ligands, false)
+  assert.equal(heldBy(ligandApart, proteinOnly), heldBy(ligandApart, proteinOnly))
+  assert.equal(heldBy(structureOf([heavy, later])).models, true)
+  // An assembly is held where it draws a picture the asymmetric unit doesn't: copying a chain, or leaving one out, but
+  // not placing each chain once where it stands, nor moving the whole entry rigidly, which its framing takes away
+  const twoChains: Partial<AtomRecord>[] = [heavy, { chain: 'B', labelChain: 'B' }]
+  const assembled = (assemblies: Assemblies) => heldBy(structureOf(twoChains, assemblies)).assemblies
+  assert.equal(assembled(assemblyOf([['1,2', ['A', 'B']]])), true)
+  assert.equal(assembled(assemblyOf([['1', ['A']]])), true)
+  assert.equal(assembled(assemblyOf([['1', ['A', 'B']]])), false)
+  assert.equal(assembled(assemblyOf([['1', ['A']], ['1', ['B']]])), false)
+  assert.equal(assembled(assemblyOf([['2', ['A', 'B']]])), false)
+  assert.equal(assembled(assemblyOf([['2', ['A', 'B']]], [['2', halfTurn]])), false)
+  // Nor one whose operator isn't given, or that names a chain the entry hasn't
+  assert.equal(assembled(assemblyOf([['3', ['A', 'B']]])), false)
+  assert.equal(assembled(assemblyOf([['1,2', ['C']]])), false)
+  assert.equal(assembled(noAssemblies), false)
+})
+
+void test('an assembly chosen places the pieces and frames their bounds, and a new entry starts on the asymmetric unit', () => {
+  const structure = structureOf([heavy, { atomName: 'CB', x: 3 }], dimer)
+  const entryBounds: StructureBounds = { center: [1.5, 0, 0], radius: 3.2, spread: [2.25, 0, 0, 0, 0, 0] }
+  useStore.setState({ structure, entryBounds, bounds: entryBounds, options: defaultOptions })
+  useStore.getState().setOptions({ assembly: '1' })
+  const placed = useStore.getState()
+  assert.equal(placed.placements.plain, false)
+  assert.equal(placed.placements.pieces.count, 2)
+  assert.deepEqual(placed.placements.pieces.names, ['', 'A', 'A-2'])
+  // The copy sits a half turn about z and ten ångströms along x from the first, so the four atoms centre on x = 5
+  assert.deepEqual(placed.bounds.center, [5, 0, 0])
+  assert.ok(placed.bounds.radius > entryBounds.radius)
+  // Back on the asymmetric unit, the entry's own placements and bounds
+  useStore.getState().setOptions({ assembly: '' })
+  assert.equal(useStore.getState().placements.plain, true)
+  assert.equal(useStore.getState().bounds, entryBounds)
+  // An assembly the entry doesn't offer draws the asymmetric unit
+  useStore.getState().setOptions({ assembly: '7' })
+  assert.equal(useStore.getState().placements.plain, true)
+  useStore.setState({ structure: emptyStructure, entryBounds: noBounds, bounds: noBounds, options: defaultOptions })
 })
 
 void test('the options table gives the defaults, in the panel folders, with every key of the options', () => {
@@ -207,6 +281,8 @@ void test('the options table gives the defaults, in the panel folders, with ever
     }
     if (entry.kind === 'choice') assert.ok(Object.values(entry.choices).includes(entry.default), key)
     if (entry.kind === 'style') assert.ok(styles.some((style) => style.id === entry.default), key)
+    // A choice the entry offers starts on the one every entry has
+    if (entry.kind === 'entry') assert.equal(entry.default, '', key)
     // A control another hides names that control by its key, which is an option of its own
     if (entry.shownWhile && 'option' in entry.shownWhile) {
       assert.ok(isOption(entry.shownWhile.option), `${key} depends on ${entry.shownWhile.option}`)
@@ -297,10 +373,10 @@ void test('the shown atoms of an entry as it arrives grow on from the last snaps
 
 void test('what an entry holds keeps its object across its snapshots as it arrives, until a snapshot holds more', () => {
   const snapshots = arriving([heavy, { ...heavy, residueNumber: 2 }, { ...heavy, residueNumber: 3 }, { ...water, residueNumber: 4 }])
-  const first = entryHolds({ structure: snapshots[0] })
-  assert.equal(entryHolds({ structure: snapshots[1] }), first)
-  assert.equal(entryHolds({ structure: snapshots[2] }), first)
-  const withWaters = entryHolds({ structure: snapshots[3] })
+  const first = heldBy(snapshots[0])
+  assert.equal(heldBy(snapshots[1]), first)
+  assert.equal(heldBy(snapshots[2]), first)
+  const withWaters = heldBy(snapshots[3])
   assert.notEqual(withWaters, first)
   assert.equal(withWaters.waters, true)
 })

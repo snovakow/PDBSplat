@@ -1,0 +1,704 @@
+// Where an entry's pieces are drawn: a list of operators, each a rotation and a shift, the first of them the identity,
+// and the pieces, each one chain of the structure under one operator, holding those of the chain's runs the operator
+// is applied to. A plain entry has the identity alone and a piece for each chain, which holds all of it. An assembly
+// the entry's file defines has an operator for each copy it builds, its pieces copy by copy, each copy's in the order
+// of the structure's chains, and each copy's chains named as the RCSB's assembly files name them
+
+import { vdwRadii } from './elements.ts'
+import { neighbourGrid } from './neighbours.ts'
+import type { Spread, StructureBounds } from './bounds.ts'
+import type { Assemblies, Structure } from './structure.ts'
+
+// The floats of an operator: its rotation's nine numbers by rows, then its shift's three
+export const operatorSize = 12
+
+const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+
+// The pieces, numbered from 1, as a plain entry's chains are from their first, so that 0 is no piece: each one's
+// chain, operator, the runs of its chain it holds in the chain's order, or null for all of them, and its name, the
+// chain's own for a plain entry's piece and for an assembly's first copy
+export interface PlacedPieces {
+  // How many there are, so that the columns hold one more, for the piece 0 that's none
+  count: number
+  chain: Uint32Array
+  operator: Uint32Array
+  runs: (Uint32Array | null)[]
+  names: string[]
+}
+
+export interface Placements {
+  operators: Float64Array
+  // Each operator's inverse, which takes what it placed back into the piece's own frame
+  inverses: Float64Array
+  // Whether each operator is the identity, number for number, which leaves what it places as it was
+  identities: Uint8Array
+  pieces: PlacedPieces
+  // Whether they're the plain entry's: the identity alone, each chain whole in a piece of its own, in the chains' order
+  plain: boolean
+  // How many pieces draw one chain at most
+  copies: number
+}
+
+// How many times the placements draw a chain at most, which what's sized by the instances drawn is sized by
+export function copiesOf(placements: Placements) {
+  return placements.copies
+}
+
+// The operators from their floats, each marked where it's the identity
+function operatorsOf(matrices: readonly (readonly number[])[]) {
+  const operators = new Float64Array(matrices.length * operatorSize)
+  const inverses = new Float64Array(matrices.length * operatorSize)
+  const identities = new Uint8Array(matrices.length)
+  matrices.forEach((matrix, k) => {
+    operators.set(matrix, k * operatorSize)
+    inverses.set(invert(matrix), k * operatorSize)
+    identities[k] = matrix.every((value, at) => value === identity[at]) ? 1 : 0
+  })
+  return { operators, inverses, identities }
+}
+
+const plainFound = new WeakMap<object, Placements>()
+
+// A plain entry's placements: the identity, and a piece for each chain in the chains' order, holding all its runs. The
+// same object comes back for the same chains
+export function plainPlacements(structure: Pick<Structure, 'chains'>): Placements {
+  const { chains } = structure
+  const found = plainFound.get(chains)
+  if (found) return found
+  const placements = makePlain(chains)
+  plainFound.set(chains, placements)
+  return placements
+}
+
+function makePlain(chains: Structure['chains']): Placements {
+  const count = chains.count
+  const chain = new Uint32Array(count + 1)
+  for (let k = 0; k < count; k++) chain[k + 1] = k
+  return {
+    ...operatorsOf([identity]),
+    pieces: {
+      count,
+      chain,
+      operator: new Uint32Array(count + 1),
+      runs: new Array<Uint32Array | null>(count + 1).fill(null),
+      names: ['', ...chains.name],
+    },
+    plain: true,
+    copies: 1,
+  }
+}
+
+// The operators' IDs an item of a list names: a range of whole numbers such as 1-60, or one ID
+function expandItem(item: string): string[] {
+  if (item === '') return []
+  const range = /^(\d+)-(\d+)$/.exec(item)
+  if (!range) return [item]
+  const first = Number(range[1])
+  const last = Number(range[2])
+  return Array.from({ length: Math.max(0, last - first + 1) }, (_, k) => String(first + k))
+}
+
+// The operators an operator expression builds copies by, each copy as the IDs of the operators it's composed of: a list
+// such as 1, 1,2,3, (1-60) or (1,2,5), an operator for each copy, or a product of lists such as (1-5)(61-88), a copy
+// for every pairing of one operator of each list, the first list's outermost. A copy of a product is placed by its
+// operators composed in the order they're written, so that the last is applied first, as the RCSB's own assembly
+// files place them
+export function expandExpression(expression: string): string[][] {
+  const text = expression.replace(/\s+/g, '')
+  const groups = text.includes('(') ? [...text.matchAll(/\(([^)]*)\)/g)].map((match) => match[1]) : [text]
+  let copies: string[][] = [[]]
+  for (const group of groups) {
+    const ids = group.split(',').flatMap(expandItem)
+    copies = copies.flatMap((copy) => ids.map((id) => [...copy, id]))
+  }
+  return groups.length > 0 ? copies.filter((copy) => copy.length > 0) : []
+}
+
+// An operator composed with another, a·b, which applies b first
+function compose(a: readonly number[], b: readonly number[]): number[] {
+  const out = new Array<number>(operatorSize)
+  for (let row = 0; row < 3; row++) {
+    for (let column = 0; column < 3; column++) {
+      out[row * 3 + column] =
+        a[row * 3] * b[column] + a[row * 3 + 1] * b[3 + column] + a[row * 3 + 2] * b[6 + column]
+    }
+    out[9 + row] = a[row * 3] * b[9] + a[row * 3 + 1] * b[10] + a[row * 3 + 2] * b[11] + a[9 + row]
+  }
+  return out
+}
+
+// An operator's inverse, by the rotation's adjugate, as a file's rotation may not be orthonormal to its last digit
+function invert(m: readonly number[]): number[] {
+  const [a, b, c, d, e, f, g, h, i] = m
+  const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+  const r = [e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d].map(
+    (value) => value / det,
+  )
+  const shift = [0, 1, 2].map((row) => -(r[row * 3] * m[9] + r[row * 3 + 1] * m[10] + r[row * 3 + 2] * m[11]))
+  return [...r, ...shift]
+}
+
+// The operators an assembly's expressions name, by their IDs: those whose twelve numbers are all finite, as one with a
+// number missing places nothing
+function knownOperators(assemblies: Assemblies) {
+  const known = new Map<string, number[]>()
+  for (const { id, matrix } of assemblies.operators) {
+    if (matrix.length === operatorSize && matrix.every(Number.isFinite)) known.set(id, matrix)
+  }
+  return known
+}
+
+// An assembly's placements, or null where the file defines no assembly by that ID or it places nothing: a copy for
+// each composition of operators its generators' expressions build, in the order they're first built, each copy holding
+// the label chains every generator that builds it lists. A copy built by an operator that isn't known is left out.
+// Each copy's pieces are its chains in the structure's order, each holding the runs of its label chains, and named as
+// the RCSB's assembly files name a copy's chains: the first copy's by their own names, and each later copy's by its
+// own followed by the IDs of the operators it's composed of, such as A-2 or A-1-62
+export function assemblyPlacements(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, id: string): Placements | null {
+  const { assemblies, chains, runs } = structure
+  const known = knownOperators(assemblies)
+  const copies = new Map<string, { matrix: number[]; labels: Set<string> }>()
+  for (const generator of assemblies.generators) {
+    if (generator.assembly !== id) continue
+    for (const ids of expandExpression(generator.expression)) {
+      const matrices = ids.map((name) => known.get(name))
+      if (matrices.some((matrix) => matrix === undefined)) continue
+      const key = ids.join('-')
+      let copy = copies.get(key)
+      if (!copy) {
+        copy = { matrix: matrices.reduce<number[]>((product, matrix) => compose(product, matrix ?? identity), identity), labels: new Set() }
+        copies.set(key, copy)
+      }
+      for (const label of generator.labels) copy.labels.add(label)
+    }
+  }
+  const chain: number[] = [0]
+  const operator: number[] = [0]
+  const heldRuns: (Uint32Array | null)[] = [null]
+  const names: string[] = ['']
+  const matrices: number[][] = [identity]
+  let first = true
+  for (const [key, { matrix, labels }] of copies) {
+    matrices.push(matrix)
+    for (let c = 0; c < chains.count; c++) {
+      const held: number[] = []
+      const from = chains.firstRun[c]
+      const to = chains.firstRun[c + 1]
+      for (let k = from; k < to; k++) if (labels.has(runs.label[chains.runs[k]])) held.push(chains.runs[k])
+      if (held.length === 0) continue
+      chain.push(c)
+      operator.push(matrices.length - 1)
+      heldRuns.push(held.length === to - from ? null : Uint32Array.from(held))
+      names.push(first ? chains.name[c] : `${chains.name[c]}-${key}`)
+    }
+    first = false
+  }
+  if (chain.length === 1) return null
+  const perChain = new Map<number, number>()
+  for (let piece = 1; piece < chain.length; piece++) perChain.set(chain[piece], (perChain.get(chain[piece]) ?? 0) + 1)
+  return {
+    ...operatorsOf(matrices),
+    pieces: { count: chain.length - 1, chain: Uint32Array.from(chain), operator: Uint32Array.from(operator), runs: heldRuns, names },
+    plain: false,
+    copies: Math.max(...perChain.values()),
+  }
+}
+
+// The runs a piece holds, in its chain's order
+export function pieceRuns(structure: Pick<Structure, 'chains'>, pieces: PlacedPieces, piece: number): ArrayLike<number> {
+  const held = pieces.runs[piece]
+  if (held) return held
+  const { chains } = structure
+  const chain = pieces.chain[piece]
+  return chains.runs.subarray(chains.firstRun[chain], chains.firstRun[chain + 1])
+}
+
+// How far two operators' rotations, and their shifts in ångströms, may differ and still be taken for the same: a
+// file's numbers have six decimals, and its shifts reach a few hundred ångströms
+const sameRotation = 1e-3
+const sameShift = 1e-2
+
+// Whether two sets of placements draw the same picture once the structure is posed by its own spread, as it's framed:
+// the same pieces, each the same runs of the same chain in the same order, each placed by the other's operator after
+// one rigid move common to all of them, which the pose takes away
+export function samePicture(structure: Pick<Structure, 'chains'>, a: Placements, b: Placements) {
+  const { pieces } = a
+  if (pieces.count !== b.pieces.count) return false
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    if (pieces.chain[piece] !== b.pieces.chain[piece]) return false
+    const runsA = pieceRuns(structure, pieces, piece)
+    const runsB = pieceRuns(structure, b.pieces, piece)
+    if (runsA.length !== runsB.length) return false
+    for (let k = 0; k < runsA.length; k++) if (runsA[k] !== runsB[k]) return false
+  }
+  const operatorOf = (placements: Placements, piece: number) => {
+    const at = placements.pieces.operator[piece] * operatorSize
+    return Array.from(placements.operators.subarray(at, at + operatorSize))
+  }
+  const move = compose(operatorOf(b, 1), invert(operatorOf(a, 1)))
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const moved = compose(move, operatorOf(a, piece))
+    const target = operatorOf(b, piece)
+    for (let k = 0; k < operatorSize; k++) {
+      if (Math.abs(moved[k] - target[k]) > (k < 9 ? sameRotation : sameShift)) return false
+    }
+  }
+  return true
+}
+
+// An assembly the panel offers, by its ID, and as it's listed, such as "1: 60-meric"
+export interface AssemblyChoice {
+  id: string
+  label: string
+}
+
+const choicesFound = new WeakMap<Assemblies, AssemblyChoice[]>()
+
+// The assemblies the panel offers beside the asymmetric unit, in the file's order: each that places something and draws
+// a picture neither the asymmetric unit nor an assembly before it does, as one that places each chain once where it
+// stands, or that moves the whole entry rigidly, draws the asymmetric unit's own. One that leaves a chain out is a
+// picture of its own. They're found once for the assemblies a structure holds
+export function assemblyChoices(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>): AssemblyChoice[] {
+  const { assemblies } = structure
+  let choices = choicesFound.get(assemblies)
+  if (choices) return choices
+  choices = []
+  const drawn = [plainPlacements(structure)]
+  for (const { id, oligomers } of assemblies.list) {
+    const placements = assemblyPlacements(structure, id)
+    if (!placements || drawn.some((other) => samePicture(structure, other, placements))) continue
+    drawn.push(placements)
+    choices.push({ id, label: oligomers ? `${id}: ${oligomers}` : id })
+  }
+  choicesFound.set(assemblies, choices)
+  return choices
+}
+
+// The placements an Assembly choice draws: the assembly's where the panel offers it, and otherwise, as for the
+// asymmetric unit, the plain entry's
+export function placementsFor(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, assembly: string): Placements {
+  const offered = assembly !== '' && assemblyChoices(structure).some((choice) => choice.id === assembly)
+  return (offered ? assemblyPlacements(structure, assembly) : null) ?? plainPlacements(structure)
+}
+
+// Writes the operator that takes what one operator places into the frame of another's: the second's inverse after the
+// first, so that a copy by the first lies there as it lies beside the copy by the second
+export function relativeOperator(placements: Placements, first: number, second: number, out: { [index: number]: number }) {
+  const { operators, inverses } = placements
+  const a = second * operatorSize
+  const b = first * operatorSize
+  for (let row = 0; row < 3; row++) {
+    const x = inverses[a + row * 3]
+    const y = inverses[a + row * 3 + 1]
+    const z = inverses[a + row * 3 + 2]
+    for (let column = 0; column < 3; column++) {
+      out[row * 3 + column] = x * operators[b + column] + y * operators[b + 3 + column] + z * operators[b + 6 + column]
+    }
+    out[9 + row] = x * operators[b + 9] + y * operators[b + 10] + z * operators[b + 11] + inverses[a + 9 + row]
+  }
+}
+
+// Writes a point placed by an operator
+export function placePoint(
+  operators: Float64Array,
+  operator: number,
+  from: ArrayLike<number>,
+  fromAt: number,
+  to: { [index: number]: number },
+  toAt: number,
+) {
+  const o = operator * operatorSize
+  const x = from[fromAt]
+  const y = from[fromAt + 1]
+  const z = from[fromAt + 2]
+  for (let row = 0; row < 3; row++) {
+    to[toAt + row] =
+      operators[o + row * 3] * x + operators[o + row * 3 + 1] * y + operators[o + row * 3 + 2] * z + operators[o + 9 + row]
+  }
+}
+
+// Writes a covariance, [xx, xy, xz, yy, yz, zz], turned by an operator's rotation R as R Σ Rᵀ
+export function placeCovariance(
+  operators: Float64Array,
+  operator: number,
+  from: ArrayLike<number>,
+  fromAt: number,
+  to: { [index: number]: number },
+  toAt: number,
+) {
+  const o = operator * operatorSize
+  const xx = from[fromAt]
+  const xy = from[fromAt + 1]
+  const xz = from[fromAt + 2]
+  const yy = from[fromAt + 3]
+  const yz = from[fromAt + 4]
+  const zz = from[fromAt + 5]
+  // Each row of R Σ, then that taken against each row of R
+  const r = operators
+  const a0 = r[o] * xx + r[o + 1] * xy + r[o + 2] * xz
+  const a1 = r[o] * xy + r[o + 1] * yy + r[o + 2] * yz
+  const a2 = r[o] * xz + r[o + 1] * yz + r[o + 2] * zz
+  const b0 = r[o + 3] * xx + r[o + 4] * xy + r[o + 5] * xz
+  const b1 = r[o + 3] * xy + r[o + 4] * yy + r[o + 5] * yz
+  const b2 = r[o + 3] * xz + r[o + 4] * yz + r[o + 5] * zz
+  const c0 = r[o + 6] * xx + r[o + 7] * xy + r[o + 8] * xz
+  const c1 = r[o + 6] * xy + r[o + 7] * yy + r[o + 8] * yz
+  const c2 = r[o + 6] * xz + r[o + 7] * yz + r[o + 8] * zz
+  to[toAt] = a0 * r[o] + a1 * r[o + 1] + a2 * r[o + 2]
+  to[toAt + 1] = a0 * r[o + 3] + a1 * r[o + 4] + a2 * r[o + 5]
+  to[toAt + 2] = a0 * r[o + 6] + a1 * r[o + 7] + a2 * r[o + 8]
+  to[toAt + 3] = b0 * r[o + 3] + b1 * r[o + 4] + b2 * r[o + 5]
+  to[toAt + 4] = b0 * r[o + 6] + b1 * r[o + 7] + b2 * r[o + 8]
+  to[toAt + 5] = c0 * r[o + 6] + c1 * r[o + 7] + c2 * r[o + 8]
+}
+
+// Writes a direction turned by an operator's rotation alone, as a ray's is taken into a piece's own frame by an inverse
+export function turnDirection(
+  operators: Float64Array,
+  operator: number,
+  from: ArrayLike<number>,
+  fromAt: number,
+  to: { [index: number]: number },
+  toAt: number,
+) {
+  const o = operator * operatorSize
+  const x = from[fromAt]
+  const y = from[fromAt + 1]
+  const z = from[fromAt + 2]
+  for (let row = 0; row < 3; row++) {
+    to[toAt + row] = operators[o + row * 3] * x + operators[o + row * 3 + 1] * y + operators[o + row * 3 + 2] * z
+  }
+}
+
+// How near two atoms that different copies place lie, in ångströms, to be taken for one atom at one place: twice the
+// farthest apart such copies were found, 0.052 Å between a zinc's on 10IC's axes (0.018 Å between 2BUK's calciums
+// and waters), under a third of the nearest that two different atoms of different copies come, 0.351 Å on 1M4X, where
+// they clash, and a tenth of the shortest bond
+export const samePlace = 0.1
+
+// A key that operators placing alike share: the rotation to a millionth and the shift to a ten-thousandth of an
+// ångström, finer than a file writes its coordinates
+export function operatorKey(operator: ArrayLike<number>) {
+  let key = ''
+  for (let k = 0; k < operatorSize; k++) key += `${Math.round(operator[k] * (k < 9 ? 1e6 : 1e4))} `
+  return key
+}
+
+// Each residue's sphere in its chain's own frame, about the middle of the box of its atoms, kept beside the structure's
+// residues
+interface ResidueSpheres {
+  middles: Float64Array
+  reaches: Float64Array
+}
+
+const residueSpheresFound = new WeakMap<object, ResidueSpheres>()
+
+function residueSpheres({ atoms, residues }: Pick<Structure, 'atoms' | 'residues'>): ResidueSpheres {
+  const known = residueSpheresFound.get(residues)
+  if (known) return known
+  const { positions } = atoms
+  const middles = new Float64Array(residues.count * 3)
+  const reaches = new Float64Array(residues.count)
+  for (let residue = 0; residue < residues.count; residue++) {
+    let lowX = Infinity
+    let lowY = Infinity
+    let lowZ = Infinity
+    let highX = -Infinity
+    let highY = -Infinity
+    let highZ = -Infinity
+    for (let atom = residues.firstAtom[residue]; atom < residues.firstAtom[residue + 1]; atom++) {
+      const x = positions[atom * 3]
+      const y = positions[atom * 3 + 1]
+      const z = positions[atom * 3 + 2]
+      lowX = Math.min(lowX, x)
+      lowY = Math.min(lowY, y)
+      lowZ = Math.min(lowZ, z)
+      highX = Math.max(highX, x)
+      highY = Math.max(highY, y)
+      highZ = Math.max(highZ, z)
+    }
+    if (lowX > highX) continue
+    middles[residue * 3] = (lowX + highX) / 2
+    middles[residue * 3 + 1] = (lowY + highY) / 2
+    middles[residue * 3 + 2] = (lowZ + highZ) / 2
+    reaches[residue] = Math.hypot(highX - lowX, highY - lowY, highZ - lowZ) / 2
+  }
+  const found = { middles, reaches }
+  residueSpheresFound.set(residues, found)
+  return found
+}
+
+// The atoms the operators put at one place, kept beside the placements with the entry they place: for each piece, as
+// pairs of rows, each atom it places within samePlace of an atom that a piece under an earlier operator places, beside
+// that atom, or null where it places none
+const coincidencesFound = new WeakMap<Placements, { structure: object; pairs: (Uint32Array | null)[] }>()
+
+// Finds the atoms the operators put at one place, whichever atoms are shown. Two copies matter only by how one lies in
+// the other's frame, so each pair of parts placed alike is searched once: a piece's atoms taken into the frame of a
+// piece under an earlier operator whose sphere its own meets, residue by residue as their spheres reach that piece's,
+// and looked for among the atoms that piece holds there
+function coincidences(structure: Pick<Structure, 'atoms' | 'residues' | 'runs' | 'chains'>, placements: Placements) {
+  const known = coincidencesFound.get(placements)
+  if (known && known.structure === structure) return known.pairs
+  const { atoms, residues, runs } = structure
+  const { positions } = atoms
+  const { pieces } = placements
+  const { middles: residueMiddles, reaches: residueReaches } = residueSpheres(structure)
+  // Each piece's part, which pieces holding the same runs share, and its sphere in its own frame, about the middle of
+  // the box of its residues' spheres, found once for each part; and each piece's middle placed
+  const parts = Array.from({ length: pieces.count + 1 }, (_, piece) => pieces.runs[piece]?.join(' ') ?? `chain ${pieces.chain[piece]}`)
+  const partSpheres = new Map<string, number[]>()
+  const middles = new Float64Array((pieces.count + 1) * 3)
+  const reaches = new Float64Array(pieces.count + 1).fill(-1)
+  const placed = new Float64Array((pieces.count + 1) * 3)
+  const reaching: number[] = []
+  const held = new Uint8Array(runs.count)
+  let farthest = 0
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    let sphere = partSpheres.get(parts[piece])
+    if (!sphere) {
+      const own = pieceRuns(structure, pieces, piece)
+      const low = [Infinity, Infinity, Infinity]
+      const high = [-Infinity, -Infinity, -Infinity]
+      for (let k = 0; k < own.length; k++) {
+        held[own[k]] = 1
+        for (let residue = runs.firstResidue[own[k]]; residue < runs.firstResidue[own[k] + 1]; residue++) {
+          for (let axis = 0; axis < 3; axis++) {
+            low[axis] = Math.min(low[axis], residueMiddles[residue * 3 + axis] - residueReaches[residue])
+            high[axis] = Math.max(high[axis], residueMiddles[residue * 3 + axis] + residueReaches[residue])
+          }
+        }
+      }
+      sphere = [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, (low[2] + high[2]) / 2, low[0] > high[0] ? -1 : Math.hypot(high[0] - low[0], high[1] - low[1], high[2] - low[2]) / 2]
+      partSpheres.set(parts[piece], sphere)
+    }
+    if (sphere[3] < 0) continue
+    for (let axis = 0; axis < 3; axis++) middles[piece * 3 + axis] = sphere[axis]
+    reaches[piece] = sphere[3]
+    farthest = Math.max(farthest, reaches[piece])
+    placePoint(placements.operators, pieces.operator[piece], middles, piece * 3, placed, piece * 3)
+    reaching.push(piece)
+  }
+  const members: number[] = []
+  for (let run = 0; run < runs.count; run++) {
+    if (held[run] === 1) for (let atom = runs.firstAtom[run]; atom < runs.firstAtom[run + 1]; atom++) members.push(atom)
+  }
+  // The atoms in their chains' own frame, and the pieces by their placed middles
+  const grid = neighbourGrid(positions, samePlace, members)
+  const near = neighbourGrid(placed, 2 * farthest + samePlace, reaching)
+  const holds = (piece: number, run: number) => pieces.runs[piece]?.includes(run) ?? runs.chain[run] === pieces.chain[piece]
+  const searched = new Map<string, number[]>()
+  const relative = new Float64Array(operatorSize)
+  const point = new Float64Array(3)
+  // The pair under way: the atom looked for, the piece it's looked for in, and where its pairs go
+  let looked = 0
+  let other = 0
+  let found: number[] = []
+  const visit = (atom: number) => {
+    if (holds(other, residues.run[atoms.residue[atom]])) found.push(looked, atom)
+  }
+  const search = (piece: number) => {
+    const at = other * 3
+    const within = reaches[other] + samePlace
+    const own = pieceRuns(structure, pieces, piece)
+    for (let k = 0; k < own.length; k++) {
+      for (let residue = runs.firstResidue[own[k]]; residue < runs.firstResidue[own[k] + 1]; residue++) {
+        placePoint(relative, 0, residueMiddles, residue * 3, point, 0)
+        const reach = within + residueReaches[residue]
+        if ((point[0] - middles[at]) ** 2 + (point[1] - middles[at + 1]) ** 2 + (point[2] - middles[at + 2]) ** 2 > reach * reach) continue
+        for (let atom = residues.firstAtom[residue]; atom < residues.firstAtom[residue + 1]; atom++) {
+          placePoint(relative, 0, positions, atom * 3, point, 0)
+          looked = atom
+          grid.forEachWithin(point[0], point[1], point[2], visit)
+        }
+      }
+    }
+  }
+  const pairs: (Uint32Array | null)[] = new Array<Uint32Array | null>(pieces.count + 1).fill(null)
+  const piecePairs: number[] = []
+  for (const piece of reaching) {
+    const operator = pieces.operator[piece]
+    const at = piece * 3
+    piecePairs.length = 0
+    near.forEachWithin(placed[at], placed[at + 1], placed[at + 2], (candidate, distanceSquared) => {
+      const reach = reaches[piece] + reaches[candidate] + samePlace
+      if (pieces.operator[candidate] >= operator || distanceSquared > reach * reach) return
+      relativeOperator(placements, operator, pieces.operator[candidate], relative)
+      const key = `${parts[piece]}|${parts[candidate]}|${operatorKey(relative)}`
+      let pairsFound = searched.get(key)
+      if (!pairsFound) {
+        other = candidate
+        found = []
+        search(piece)
+        pairsFound = found
+        searched.set(key, pairsFound)
+      }
+      for (const row of pairsFound) piecePairs.push(row)
+    })
+    if (piecePairs.length > 0) pairs[piece] = Uint32Array.from(piecePairs)
+  }
+  coincidencesFound.set(placements, { structure, pairs })
+  return pairs
+}
+
+// Each set of placements' atoms left out, by the atoms shown they were found for
+const leftOutFound = new WeakMap<Placements, WeakMap<Uint8Array, (Uint32Array | null)[]>>()
+
+// The atoms each piece leaves out of those shown, by their rows in order, or null where it leaves none out: each atom
+// it places at one place with a shown atom that a piece under an earlier operator places, whether a copy of the same
+// atom, as on an assembly's axis, or of another, so that each place is drawn once, by the earliest operator. Which is
+// kept depends only on the operators' order and the atoms shown, among which alone a pair counts, so that no atom
+// drawn is left out for one that isn't. The entry's own placements leave none out, as they place each atom once, and
+// atoms the entry itself writes at one place stand, as a pair under one operator isn't one the operators made
+export function copiesLeftOut(
+  structure: Pick<Structure, 'atoms' | 'residues' | 'runs' | 'chains'>,
+  placements: Placements,
+  shown: Uint8Array,
+): (Uint32Array | null)[] {
+  const { pieces } = placements
+  if (placements.plain) return new Array<Uint32Array | null>(pieces.count + 1).fill(null)
+  let byShown = leftOutFound.get(placements)
+  const known = byShown?.get(shown)
+  if (known) return known
+  const pairs = coincidences(structure, placements)
+  const left = pairs.map((found) => {
+    if (!found) return null
+    const rows: number[] = []
+    for (let k = 0; k < found.length; k += 2) if (shown[found[k]] && shown[found[k + 1]]) rows.push(found[k])
+    if (rows.length === 0) return null
+    rows.sort((a, b) => a - b)
+    return Uint32Array.from(rows.filter((row, k) => k === 0 || row !== rows[k - 1]))
+  })
+  if (!byShown) {
+    byShown = new WeakMap()
+    leftOutFound.set(placements, byShown)
+  }
+  byShown.set(shown, left)
+  return left
+}
+
+// Whether an atom is among those a piece leaves out, given in order
+export function leavesOut(left: Uint32Array | null, atom: number) {
+  if (!left) return false
+  let low = 0
+  let high = left.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (left[middle] < atom) low = middle + 1
+    else high = middle
+  }
+  return left[low] === atom
+}
+
+// Writes a piece's placed atoms among the atoms at the given rows, run by run, but those it leaves out of them: their
+// rows into the atoms given, and their places, as placePoint places them, into the places given, which hold a piece's
+// most. Gives how many there are
+function placePieceAtoms(
+  structure: Pick<Structure, 'chains' | 'runs' | 'atoms'>,
+  placements: Placements,
+  piece: number,
+  mask: Uint8Array,
+  left: Uint32Array | null,
+  atoms: Uint32Array,
+  places: Float64Array,
+) {
+  const { runs } = structure
+  const { positions } = structure.atoms
+  const { pieces, operators, identities } = placements
+  const operator = pieces.operator[piece]
+  const inPlace = identities[operator] === 1
+  const o = operator * operatorSize
+  const r0 = operators[o]
+  const r1 = operators[o + 1]
+  const r2 = operators[o + 2]
+  const r3 = operators[o + 3]
+  const r4 = operators[o + 4]
+  const r5 = operators[o + 5]
+  const r6 = operators[o + 6]
+  const r7 = operators[o + 7]
+  const r8 = operators[o + 8]
+  const t0 = operators[o + 9]
+  const t1 = operators[o + 10]
+  const t2 = operators[o + 11]
+  const held = pieceRuns(structure, pieces, piece)
+  let count = 0
+  for (let k = 0; k < held.length; k++) {
+    const run = held[k]
+    for (let atom = runs.firstAtom[run]; atom < runs.firstAtom[run + 1]; atom++) {
+      if (!mask[atom] || leavesOut(left, atom)) continue
+      const x = positions[atom * 3]
+      const y = positions[atom * 3 + 1]
+      const z = positions[atom * 3 + 2]
+      atoms[count] = atom
+      places[count * 3] = inPlace ? x : r0 * x + r1 * y + r2 * z + t0
+      places[count * 3 + 1] = inPlace ? y : r3 * x + r4 * y + r5 * z + t1
+      places[count * 3 + 2] = inPlace ? z : r6 * x + r7 * y + r8 * z + t2
+      count++
+    }
+  }
+  return count
+}
+
+// A share just short of one, which a squared distance is held under before the root is passed by, so that rounding
+// never passes by an atom that reaches farthest
+const nearlyOne = 1 - 1e-9
+
+// The bounds of the placed copies of the atoms at the given rows, but those the pieces leave out of them, worked out
+// exactly, as the bounds of an entry's own atoms are. Each piece's atoms are placed afresh for each pass, as holding
+// every copy's would take far more room than placing them again takes time
+export function placedBounds(structure: Structure, rows: ArrayLike<number>, placements: Placements): StructureBounds {
+  const mask = new Uint8Array(structure.atoms.count)
+  for (let i = 0; i < rows.length; i++) mask[rows[i]] = 1
+  const radii = vdwRadii(structure.elements)
+  const { element } = structure.atoms
+  const { pieces } = placements
+  const { firstAtom } = structure.runs
+  const left = copiesLeftOut(structure, placements, mask)
+  let most = 0
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const held = pieceRuns(structure, pieces, piece)
+    let size = 0
+    for (let k = 0; k < held.length; k++) size += firstAtom[held[k] + 1] - firstAtom[held[k]]
+    most = Math.max(most, size)
+  }
+  const atoms = new Uint32Array(most)
+  const places = new Float64Array(most * 3)
+  let count = 0
+  let x = 0
+  let y = 0
+  let z = 0
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const placed = placePieceAtoms(structure, placements, piece, mask, left[piece], atoms, places)
+    for (let k = 0; k < placed; k++) {
+      x += places[k * 3]
+      y += places[k * 3 + 1]
+      z += places[k * 3 + 2]
+    }
+    count += placed
+  }
+  const share = count > 0 ? 1 / count : 1
+  const center: StructureBounds['center'] = [x * share, y * share, z * share]
+  let radius = 0
+  const sums = [0, 0, 0, 0, 0, 0]
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const placed = placePieceAtoms(structure, placements, piece, mask, left[piece], atoms, places)
+    for (let k = 0; k < placed; k++) {
+      const dx = places[k * 3] - center[0]
+      const dy = places[k * 3 + 1] - center[1]
+      const dz = places[k * 3 + 2] - center[2]
+      // An atom whose centre lies well within the radius less its own is passed by without the slower root
+      const within = radius - radii[element[atoms[k]]]
+      if (!(within > 0 && dx * dx + dy * dy + dz * dz < within * within * nearlyOne)) {
+        radius = Math.max(radius, Math.hypot(dx, dy, dz) + radii[element[atoms[k]]])
+      }
+      sums[0] += dx * dx
+      sums[1] += dx * dy
+      sums[2] += dx * dz
+      sums[3] += dy * dy
+      sums[4] += dy * dz
+      sums[5] += dz * dz
+    }
+  }
+  const spread: Spread = [sums[0] * share, sums[1] * share, sums[2] * share, sums[3] * share, sums[4] * share, sums[5] * share]
+  return { center, radius, spread }
+}

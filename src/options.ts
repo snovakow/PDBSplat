@@ -35,17 +35,26 @@ export type Folder = 'Look' | 'Colour' | 'Atoms' | 'Scene'
 export type ShownFor = 'every' | { kind: StyleKind } | { styles: readonly Style[] }
 
 // What an entry holds that a control acts on: more than one model, residues recorded in more than one conformation,
-// waters, hydrogens, and ligands, its residues outside polymer chains other than waters
+// waters, hydrogens, ligands, its residues outside polymer chains other than waters, and assemblies its file defines
+// that each draw a picture of their own
 export interface EntryHolds {
   models: boolean
   alternates: boolean
   waters: boolean
   hydrogens: boolean
   ligands: boolean
+  assemblies: boolean
 }
 
 // An entry that holds all of them, for which no control hides by the entry
-export const wholeEntry: EntryHolds = { models: true, alternates: true, waters: true, hydrogens: true, ligands: true }
+export const wholeEntry: EntryHolds = {
+  models: true,
+  alternates: true,
+  waters: true,
+  hydrogens: true,
+  ligands: true,
+  assemblies: true,
+}
 
 // What hides a control. Another control, by its key in the table: this one shows only while that control shows and its
 // value is the one given, isn't it, or is above or below it. Or what's drawn: this one shows only while everything
@@ -91,10 +100,17 @@ export interface StyleChoice extends Control<Style> {
   kind: 'style'
 }
 
+// One of the choices the entry offers, which the panel lists for each entry, by an ID of the entry's, its default the
+// one every entry has
+export interface EntryChoice extends Control<string> {
+  kind: 'entry'
+}
+
 const slider = (entry: Omit<Slider, 'kind'>): Slider => ({ kind: 'slider', ...entry })
 const toggle = (entry: Omit<Switch, 'kind'>): Switch => ({ kind: 'switch', ...entry })
 const choice = <T extends string>(entry: Omit<Choice<T>, 'kind'>): Choice<T> => ({ kind: 'choice', ...entry })
 const styleChoice = (entry: Omit<StyleChoice, 'kind'>): StyleChoice => ({ kind: 'style', ...entry })
+const entryChoice = (entry: Omit<EntryChoice, 'kind'>): EntryChoice => ({ kind: 'entry', ...entry })
 
 const every: ShownFor = 'every'
 const splats: ShownFor = { kind: 'splats' }
@@ -213,6 +229,18 @@ export const viewOptions = {
   }),
   // How far buried atoms darken, from none at 0 to black for the most buried at 1
   burial: slider({ folder: 'Colour', label: 'Burial', default: 0.5, min: 0, max: 1, step: 0.05, shownFor: every }),
+  // Which of the entry's assemblies is drawn: its asymmetric unit, the atoms its file holds where they stand, where it
+  // starts for every entry, or an assembly its file defines, each of its chains drawn as many times, and where, as the
+  // file's operators place them, a whole virus capsid from one subunit. An assembly that draws the asymmetric unit's
+  // picture or an earlier one's isn't offered, and the control shows only for an entry whose file defines one that
+  // draws a picture of its own, by copying a chain, moving one, or leaving one out
+  assembly: entryChoice({
+    folder: 'Atoms',
+    label: 'Assembly',
+    default: '',
+    shownFor: every,
+    shownWhile: { entryHolds: 'assemblies' },
+  }),
   // The four that choose which atoms are shown, in every style: the hydrogens, the waters, an NMR entry's models, and
   // the alternate conformations some residues have. Each shows only for an entry that holds what it chooses among,
   // as it would otherwise show the same atoms however it was set
@@ -368,6 +396,7 @@ export const defaultOptions: ViewOptions = {
   detail: viewOptions.detail.default,
   colorBy: viewOptions.colorBy.default,
   burial: viewOptions.burial.default,
+  assembly: viewOptions.assembly.default,
   hydrogens: viewOptions.hydrogens.default,
   waters: viewOptions.waters.default,
   models: viewOptions.models.default,

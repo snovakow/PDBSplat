@@ -3,10 +3,10 @@ import { test } from 'node:test'
 import { statusText } from '../src/statusText.ts'
 
 // What the panel's Status reads through a load: the compressed bytes received of the total and the atoms read, then
-// whether the entry's burial has landed, or why the load failed
+// whether the entry's burial has landed, or the style it's too large to be drawn in, or why the load failed
 
 const burial = { values: new Float32Array(0), low: 0, high: 1 }
-const loading = { status: 'loading', error: null, burial: null } as const
+const loading = { status: 'loading', error: null, burial: null, tooLarge: null } as const
 
 void test('a load reads its bytes of the whole, in one unit for both, and the atoms read once there are any', () => {
   assert.equal(statusText({ ...loading, progress: null }), 'Loading…')
@@ -20,9 +20,16 @@ void test('a load reads its bytes of the whole, in one unit for both, and the at
 })
 
 void test('a ready entry reads whether its burial is still to come, and a failed load its message', () => {
-  assert.equal(statusText({ status: 'ready', error: null, progress: null, burial: null }), 'Ready, burial to come')
-  assert.equal(statusText({ status: 'ready', error: null, progress: null, burial }), 'Ready')
+  const ready = { status: 'ready', error: null, progress: null, tooLarge: null } as const
+  assert.equal(statusText({ ...ready, burial: null }), 'Ready, burial to come')
+  assert.equal(statusText({ ...ready, burial }), 'Ready')
   const error = "There's no entry 9ZZZ in the PDB"
-  assert.equal(statusText({ status: 'failed', error, progress: null, burial }), error)
-  assert.equal(statusText({ status: 'idle', error: null, progress: null, burial: null }), '')
+  assert.equal(statusText({ status: 'failed', error, progress: null, burial, tooLarge: null }), error)
+  assert.equal(statusText({ status: 'idle', error: null, progress: null, burial: null, tooLarge: null }), '')
+})
+
+void test('a ready entry too large for the surface or the field says so, whether or not its burial has landed', () => {
+  const ready = { status: 'ready', error: null, progress: null, tooLarge: 'surface' } as const
+  assert.equal(statusText({ ...ready, burial: null }), 'Too large for the surface')
+  assert.equal(statusText({ ...ready, burial, tooLarge: 'field' }), 'Too large for the field')
 })
