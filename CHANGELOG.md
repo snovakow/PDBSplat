@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.8.0 - 2026-12-02
+
+- Assembly, drawing the biological assemblies an entry's file defines, such as a whole virus capsid from the one subunit the file holds
+- Each copy of a chain in a hue of its own under Colour by chain, and named in the atom label, such as A-2 for a copy of chain A
+
 ## 0.7.0 - 2026-12-02
 
 - Long structures stood upright, so that Spin turns them about their own length
