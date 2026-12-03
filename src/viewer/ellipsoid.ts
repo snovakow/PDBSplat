@@ -294,3 +294,14 @@ export function ellipsoidPassage(side: 'near' | 'far'): Passage {
     return vec4(nearest.sub(half), nearest.add(half), out, facing)
   })()
 }
+
+// The direction the ellipsoid's surface faces where the pixel's ray meets its near or its far side, in view space: out
+// along the shape's gradient there, which is exact at every pixel and moves only as smoothly as the surface does
+export function ellipsoidNormal(side: 'near' | 'far'): Node<'vec3'> {
+  return Fn(() => {
+    const { direction, steepness, miss, out } = passing()
+    const half = sqrt(max(float(1).sub(out), 0).mul(surfaceDistanceSquared).div(steepness))
+    const met = side === 'near' ? miss.sub(direction.mul(half)) : miss.add(direction.mul(half))
+    return normalize(cameraViewMatrix.mul(vec4(times(inverseA, inverseB, met), 0)).xyz)
+  })()
+}

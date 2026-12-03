@@ -24,6 +24,7 @@ import {
   smoothstep,
   sqrt,
   uniform,
+  vec3,
   vec4,
   viewZToPerspectiveDepth,
 } from 'three/tsl'
@@ -32,6 +33,7 @@ import { defaultOptions, type ViewOptions } from '../options.ts'
 import {
   ellipsoidDepth,
   ellipsoidDimming,
+  ellipsoidNormal,
   ellipsoidPaint,
   ellipsoidPassage,
   ellipsoidReach,
@@ -284,10 +286,22 @@ function layerDepth(layer: Layer, passage: Passage, front: boolean, halved: bool
   return (halved ? depth.mul(0.5) : depth).add(gap)
 }
 
+// The direction a front layer's surface faces under the pixel, in view space, which the ambient occlusion reads with
+// its depth: the cut face's, straight back along the view's axis, where the cut has taken the near side, and otherwise
+// the ellipsoid's own where the ray enters it
+function surfaceNormal(passage: Passage) {
+  return select(passage.x.lessThan(cutAlong), vec3(0, 0, 1), ellipsoidNormal('near'))
+}
+
 // A layer's colour and depth nodes, on one passage of the pixel's ray: through the near side for a front layer, and
-// the far side for the back shell's. The depth buffer is halved while the back shell is drawn
+// the far side for the back shell's, and a front layer's normal. The depth buffer is halved while the back shell is
+// drawn
 export function layerNodes(layer: Layer, halved: boolean) {
   const front = layer === 'solid' || layer === 'ghost' || layer === 'ghostDepth'
   const passage = ellipsoidPassage(front ? 'near' : 'far')
-  return { colorNode: layerColor(layer, passage, front), depthNode: layerDepth(layer, passage, front, halved) }
+  return {
+    colorNode: layerColor(layer, passage, front),
+    depthNode: layerDepth(layer, passage, front, halved),
+    normalNode: front ? surfaceNormal(passage) : null,
+  }
 }

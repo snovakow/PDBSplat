@@ -5,7 +5,7 @@ import type BloomNode from 'three/addons/tsl/display/BloomNode.js'
 import { bloom } from 'three/addons/tsl/display/BloomNode.js'
 import type SSAONode from 'three/addons/tsl/display/SSAONode.js'
 import { ssao } from 'three/addons/tsl/display/SSAONode.js'
-import { getNormalFromDepth, mix, pass, sample, uniform, vec4 } from 'three/tsl'
+import { mix, mrt, normalView, pass, uniform, vec4 } from 'three/tsl'
 import { RenderPipeline, type Node, type PassNode, type UniformNode } from 'three/webgpu'
 import { entryHolds, useStore } from '../store.ts'
 import { asWebGPU } from './renderer.ts'
@@ -96,14 +96,18 @@ export function Effects() {
     let output: Node<'vec4'> = sceneColor
 
     if (aoOn) {
-      // A second pass draws only what's opaque, without multisampling, for a depth that can be read pixel by pixel.
-      // The splats carry no normals, so the occlusion's normals are rebuilt from that depth. The camera's inverse
-      // projection goes in as a uniform, which follows it as the window resizes or the near plane follows the camera
+      // A second pass draws only what's opaque, without multisampling, for a depth that can be read pixel by pixel,
+      // and in place of a colour, the direction each surface faces there, in view space, as the surface gives it: an
+      // ellipsoid's is exact at every pixel. Rebuilt from the depth, it chose at every outline and crease between the
+      // slopes on either side, and the choice changed with any move of the view under a pixel, which the occlusion's
+      // blur spread into grain that crawled in the crevices as the view turned. Measured on the assembly of 2BUK, a
+      // virus capsid, at its opening view, as the pixels that jump by more than 8% with their neighbours while the
+      // view turns a degree in hundredths: 380 with normals rebuilt from the depth, and 2 with the surfaces' own
       const depthPass = pass(scene, camera, { samples: 0 })
       depthPass.transparent = false
+      depthPass.setMRT(mrt({ output: normalView }))
       const depth = depthPass.getTextureNode('depth')
-      const projectionInverse = uniform(camera.projectionMatrixInverse)
-      const normals = sample((uv) => getNormalFromDepth(uv, depth, projectionInverse))
+      const normals = depthPass.getTextureNode('output')
       // Its reach is in the scene's units, ångströms
       const aoNode = ssao(depth, normals, camera)
       aoNode.radius.value = options.aoRadius
@@ -113,7 +117,7 @@ export function Effects() {
       output = vec4(sceneColor.rgb.mul(mix(1, aoNode.r, amount)), sceneColor.a)
       occlusion.current = aoNode
       occlusionAmount.current = amount
-      made.push(depthPass, projectionInverse, normals, aoNode, amount)
+      made.push(depthPass, aoNode, amount)
     }
 
     if (bloomOn) {

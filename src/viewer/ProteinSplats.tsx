@@ -316,9 +316,10 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
       if (layered) {
         const layer = (kind: Layer) => {
           const mesh = add()
-          const { colorNode, depthNode } = layerNodes(kind, backShell)
+          const { colorNode, depthNode, normalNode } = layerNodes(kind, backShell)
           mesh.material.colorNode = colorNode
           mesh.material.depthNode = depthNode
+          mesh.material.normalNode = normalNode
           mesh.renderOrder = layerOrder[kind]
           return mesh.material
         }
