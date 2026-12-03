@@ -1,10 +1,11 @@
 // A small mmCIF reader for what the app needs: the _atom_site table, its anisotropic displacements, the secondary
-// structure's ranges and _struct.title, written into a structure's tables. It reads the file's bytes as they arrive,
-// a chunk at a time, so that an entry is read as it downloads and its text is never held whole
+// structure's ranges, the assemblies and _struct.title, written into a structure's tables. It reads the file's bytes as
+// they arrive, a chunk at a time, so that an entry is read as it downloads and its text is never held whole
 
 import { CifTokenizer, decodeText, isPlainWhole, isUnknown, readNumber, type TokenSink } from './cifBytes.ts'
 import {
   StructureBuilder,
+  type Assemblies,
   type AtomRecord,
   type SecondaryStructure,
   type Structure,
@@ -157,8 +158,12 @@ const helixCategory = '_struct_conf.'
 const strandCategory = '_struct_sheet_range.'
 const rangeCategories = [helixCategory, strandCategory]
 const anisotropCategory = '_atom_site_anisotrop.'
+const assemblyCategory = '_pdbx_struct_assembly.'
+const generatorCategory = '_pdbx_struct_assembly_gen.'
+const operatorCategory = '_pdbx_struct_oper_list.'
+const assemblyCategories = [assemblyCategory, generatorCategory, operatorCategory]
 // The tables that may be written as a tag and value per column when they have one row
-const singleCategories = [...rangeCategories, anisotropCategory]
+const singleCategories = [...rangeCategories, anisotropCategory, ...assemblyCategories]
 
 // A secondary structure's run of residues in one chain, by the chain's label and the residues' places in its sequence
 interface Range {
@@ -213,6 +218,8 @@ export class MmcifReader implements TokenSink {
   // Each anisotropic tensor by its atom's id, which the atoms are joined to once the file is read, so either table may
   // come first
   private readonly tensors = new Map<AtomId, Float32Array>()
+  // The assemblies' rows as read, in the file's order
+  private readonly assemblies: Assemblies = { list: [], generators: [], operators: [] }
   // A table of one row may be written as a tag and value per column instead of a loop: each such table's tags and
   // values, in the file's order
   private readonly single = new Map<string, { columns: string[]; row: Row }>(
@@ -350,15 +357,17 @@ export class MmcifReader implements TokenSink {
     this.tokens.end()
     if (this.mode === loopTags) this.openLoop()
     if (this.mode === loopValues) this.closeLoop()
-    const { table, tensors, ranges } = this
+    const { table, tensors, ranges, assemblies } = this
     if (!table) throw new Error('The file has no atom table')
     for (const [category, { columns, row }] of this.single) {
       if (columns.length === 0) continue
       if (category === anisotropCategory) anisotropReader(columns, tensors).read(row)
+      else if (assemblyCategories.includes(category)) assemblyReader(columns, category, assemblies).read(row)
       else rangeReader(columns, category, ranges).read(row)
     }
     resolveStructures(table, byChain(ranges), 0)
     joinTensors(table, tensors)
+    table.builder.setAssemblies(assemblies)
     this.completed = table
     return table
   }
@@ -369,9 +378,11 @@ export class MmcifReader implements TokenSink {
     // The atom table's test is exact, so that _atom_site_anisotrop's loop doesn't match it
     this.atoms = columns[0]?.startsWith(atomCategory) ? atomReader(columns, this.capacity(), this.onAtom) : null
     const category = rangeCategories.find((prefix) => columns[0]?.startsWith(prefix))
+    const assembled = assemblyCategories.find((prefix) => columns[0]?.startsWith(prefix))
     this.reader =
       this.atoms ??
       (category ? rangeReader(columns, category, this.ranges) : null) ??
+      (assembled ? assemblyReader(columns, assembled, this.assemblies) : null) ??
       (columns[0]?.startsWith(anisotropCategory) ? anisotropReader(columns, this.tensors) : null)
     this.row = new Row()
     this.mode = loopValues
@@ -569,6 +580,51 @@ function anisotropReader(columns: string[], tensors: Map<AtomId, Float32Array>):
       u[k] = value
     }
     tensors.set(idOf(row, id), u)
+  }
+  return { read }
+}
+
+// The operators' columns: the rotation's nine numbers by rows, then the shift's three
+const operatorColumns = [
+  ...['[1][1]', '[1][2]', '[1][3]', '[2][1]', '[2][2]', '[2][3]', '[3][1]', '[3][2]', '[3][3]'].map((at) => `matrix${at}`),
+  ...['[1]', '[2]', '[3]'].map((at) => `vector${at}`),
+]
+
+// Reads one of the assembly tables into the assemblies: _pdbx_struct_assembly's assemblies, _pdbx_struct_assembly_gen's
+// generators, their expressions and lists written without the spaces and line breaks a long one may hold, or
+// _pdbx_struct_oper_list's operators
+function assemblyReader(columns: string[], category: string, assemblies: Assemblies): TableReader {
+  const column = columnFinder(columns, category)
+  if (category === assemblyCategory) {
+    const id = column('id')
+    const oligomers = column('oligomeric_details')
+    const read = (row: Row) => {
+      if (!row.isEmpty(id)) assemblies.list.push({ id: row.text(id), oligomers: row.text(oligomers) })
+    }
+    return { read }
+  }
+  if (category === generatorCategory) {
+    const assembly = column('assembly_id')
+    const expression = column('oper_expression')
+    const labels = column('asym_id_list')
+    const read = (row: Row) => {
+      assemblies.generators.push({
+        assembly: row.text(assembly),
+        expression: row.text(expression).replace(/\s+/g, ''),
+        labels: row
+          .text(labels)
+          .split(',')
+          .map((label) => label.trim())
+          .filter((label) => label !== ''),
+      })
+    }
+    return { read }
+  }
+  const id = column('id')
+  const numbers = operatorColumns.map((name) => column(name))
+  const read = (row: Row) => {
+    const matrix = numbers.map((at) => (row.isEmpty(at) ? NaN : row.number(at)))
+    if (!row.isEmpty(id)) assemblies.operators.push({ id: row.text(id), matrix })
   }
   return { read }
 }

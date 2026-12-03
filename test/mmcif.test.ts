@@ -462,6 +462,76 @@ _atom_site_anisotrop.U[2][3] 0.003
   assert.equal(incomplete.atoms[0].u, null)
 })
 
+// The operator table's columns, and a row of them: an ID, its type and name, and its twelve numbers
+const operatorNames = [
+  'id',
+  'type',
+  'name',
+  'symmetry_operation',
+  ...['[1][1]', '[1][2]', '[1][3]', '[2][1]', '[2][2]', '[2][3]', '[3][1]', '[3][2]', '[3][3]'].map((at) => `matrix${at}`),
+  ...['[1]', '[2]', '[3]'].map((at) => `vector${at}`),
+]
+
+function operatorRow(id: string, numbers: string[]) {
+  return `${id} 'point symmetry operation' ? ? ${numbers.join(' ')}`
+}
+
+void test('reads the assemblies, their generators and their operators, in loops or one-row tables', () => {
+  const atoms = atomTable([{}, { id: '2', label_asym_id: 'B' }])
+  const identityNumbers = ['1.000000', '0.000000', '0.000000', '0.000000', '1.000000', '0.000000', '0.000000', '0.000000', '1.000000', '0.00000', '0.00000', '0.00000']
+  const turnNumbers = ['-1.0', '0.0', '0.0', '0.0', '-1.0', '0.0', '0.0', '0.0', '1.0', '12.5', '-3', '0.25']
+  const loops = parsed(
+    loop('_pdbx_struct_assembly', ['id', 'details', 'method_details', 'oligomeric_details', 'oligomeric_count'], [
+      '1 author_defined_assembly ? 60-meric 60',
+      'P software_defined_assembly PISA dimeric 2',
+    ]) +
+      loop('_pdbx_struct_assembly_gen', ['assembly_id', 'oper_expression', 'asym_id_list'], [
+        "1 '(1-5)(61-88)' A,B",
+        // A long expression may run across lines in a text field, and a list may have spaces after its commas
+        '1\n;(1,2,\n3)\n;\n"A, B"',
+        'P P B',
+      ]) +
+      loop('_pdbx_struct_oper_list', operatorNames, [
+        operatorRow('1', identityNumbers),
+        // Numbers may be quoted, and one may be missing
+        operatorRow('P', turnNumbers.map((number) => `'${number}'`)),
+        operatorRow('3', [...turnNumbers.slice(0, 11), '?']),
+      ]) +
+      atoms,
+  )
+  assert.deepEqual(loops.assemblies.list, [
+    { id: '1', oligomers: '60-meric' },
+    { id: 'P', oligomers: 'dimeric' },
+  ])
+  assert.deepEqual(loops.assemblies.generators, [
+    { assembly: '1', expression: '(1-5)(61-88)', labels: ['A', 'B'] },
+    { assembly: '1', expression: '(1,2,3)', labels: ['A', 'B'] },
+    { assembly: 'P', expression: 'P', labels: ['B'] },
+  ])
+  const [identity, turn, missing] = loops.assemblies.operators
+  assert.deepEqual(identity, { id: '1', matrix: identityNumbers.map(Number) })
+  assert.deepEqual(turn, { id: 'P', matrix: turnNumbers.map(Number) })
+  assert.equal(missing.id, '3')
+  assert.deepEqual(missing.matrix.slice(0, 11), turnNumbers.slice(0, 11).map(Number))
+  assert.ok(Number.isNaN(missing.matrix[11]))
+
+  // Each table of one row may be written as a tag and value per column, after the atoms
+  const tags = (category: string, names: string[], values: string[]) => names.map((name, k) => `${category}.${name} ${values[k]}\n`).join('')
+  const single = parsed(
+    atoms +
+      tags('_pdbx_struct_assembly', ['id', 'details', 'oligomeric_details', 'oligomeric_count'], ['1', 'author_and_software_defined_assembly', 'dimeric', '2']) +
+      tags('_pdbx_struct_assembly_gen', ['assembly_id', 'oper_expression', 'asym_id_list'], ['1', '1,2', 'A']) +
+      tags('_pdbx_struct_oper_list', operatorNames, ['2', "'crystal symmetry operation'", '2_555', '-x,-y,z', ...turnNumbers]),
+  )
+  assert.deepEqual(single.assemblies, {
+    list: [{ id: '1', oligomers: 'dimeric' }],
+    generators: [{ assembly: '1', expression: '1,2', labels: ['A'] }],
+    operators: [{ id: '2', matrix: turnNumbers.map(Number) }],
+  })
+  // A file without them has none
+  assert.deepEqual(parsed(atoms).assemblies, { list: [], generators: [], operators: [] })
+})
+
 void test("collapses the title's whitespace", () => {
   const { title } = parsed(`_struct.title '  CRAMBIN   AT\t0.54 A  '\n${atomTable([{}])}`)
   assert.equal(title, 'CRAMBIN AT 0.54 A')

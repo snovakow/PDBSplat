@@ -116,6 +116,18 @@ export interface Arrival {
   expectedAtoms: number
 }
 
+// The assemblies an entry's file defines, as its tables give them: each assembly by its ID, with the file's word for
+// what it holds, such as 60-meric; each of its generators, an operator expression applied to a list of label chains;
+// and the operators the expressions name, each by its ID, as a rotation's nine numbers by rows and a shift's three,
+// NaN where the file gives none
+export interface Assemblies {
+  list: { id: string; oligomers: string }[]
+  generators: { assembly: string; expression: string; labels: string[] }[]
+  operators: { id: string; matrix: number[] }[]
+}
+
+export const noAssemblies: Assemblies = { list: [], generators: [], operators: [] }
+
 export interface Structure {
   title: string
   // The models' numbers, in the file's order
@@ -135,6 +147,8 @@ export interface Structure {
   insertions: string[]
   altLocs: string[]
   tallies: Tallies
+  // The assemblies its file defines, which a structure holds once all of it has arrived
+  assemblies: Assemblies
   // The arrival it's a snapshot of, or null for a structure built whole
   arrival: Arrival | null
   // Whether all of it has arrived, as a structure built whole has
@@ -145,7 +159,8 @@ export interface Structure {
 // runs and chains added, each column a copy of its new rows, each residue's first atom without the count after the
 // last; the atoms among them of another chemical form; the names each table gained; and the title, the models and the
 // tallies so far. The last batch alone has an end: every residue's secondary structure where the end of the file
-// changed a residue an earlier batch gave, and the tensors, which are joined to the atoms once the file is read
+// changed a residue an earlier batch gave, the tensors, which are joined to the atoms once the file is read, and the
+// assemblies
 export interface StructureBatch {
   title: string
   models: number[]
@@ -160,7 +175,7 @@ export interface StructureBatch {
   insertions: string[]
   altLocs: string[]
   tallies: Tallies
-  end: { structure: Uint8Array | null; tensors: Tensors | null } | null
+  end: { structure: Uint8Array | null; tensors: Tensors | null; assemblies: Assemblies } | null
 }
 
 // One atom as the builder takes it, with what its residue, run and chain are known by
@@ -285,6 +300,7 @@ export class StructureBuilder {
   private readonly chainRows = new Map<string, number>()
 
   private tensors: Tensors | null = null
+  private assemblies: Assemblies = noAssemblies
   private readonly tensorAtoms: number[] = []
   private readonly tensorValues: number[] = []
   private readonly formAtoms: number[] = []
@@ -498,7 +514,11 @@ export class StructureBuilder {
       altLocs: gained[4],
       tallies: copyTallies(this.tallies),
       end: last
-        ? { structure: this.retold ? this.residueStructure.slice(0, residues) : null, tensors: this.tensorsHeld() }
+        ? {
+            structure: this.retold ? this.residueStructure.slice(0, residues) : null,
+            tensors: this.tensorsHeld(),
+            assemblies: this.assemblies,
+          }
         : null,
     }
     taken.atoms = atoms
@@ -568,6 +588,7 @@ export class StructureBuilder {
     if (batch.end) {
       if (batch.end.structure) this.residueStructure = batch.end.structure
       this.tensors = batch.end.tensors
+      this.assemblies = batch.end.assemblies
       this.whole = true
     }
   }
@@ -697,7 +718,13 @@ export class StructureBuilder {
       insertions: [...this.insertions.table],
       altLocs: [...this.altLocs.table],
       tallies: copyTallies(this.tallies),
+      assemblies: this.assemblies,
     }
+  }
+
+  // Gives the structure the assemblies its file defines, once the file has been read
+  setAssemblies(assemblies: Assemblies) {
+    this.assemblies = assemblies
   }
 
   // The tensors given atom by atom, or appended with the last batch
