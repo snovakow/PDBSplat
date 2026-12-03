@@ -62,15 +62,16 @@ export function neighbourGrid(positions: ArrayLike<number>, radius: number, memb
 
   const radiusSquared = radius * radius
   return {
+    // Only the cells the box around the radius meets are looked in, which are fewer than the 27 around the place's own
+    // where the cells are wider than the radius, and the points within it come in the same order
     forEachWithin(x, y, z, visit) {
-      const cx = Math.floor((x - minX) / size)
-      const cy = Math.floor((y - minY) / size)
-      const cz = Math.floor((z - minZ) / size)
-      const lowX = Math.max(cx - 1, 0)
-      const highX = Math.min(cx + 1, nx - 1)
+      const lowX = Math.max(Math.floor((x - radius - minX) / size), 0)
+      const highX = Math.min(Math.floor((x + radius - minX) / size), nx - 1)
       if (lowX > highX) return
-      for (let k = Math.max(cz - 1, 0); k <= Math.min(cz + 1, nz - 1); k++) {
-        for (let j = Math.max(cy - 1, 0); j <= Math.min(cy + 1, ny - 1); j++) {
+      const highY = Math.min(Math.floor((y + radius - minY) / size), ny - 1)
+      const highZ = Math.min(Math.floor((z + radius - minZ) / size), nz - 1)
+      for (let k = Math.max(Math.floor((z - radius - minZ) / size), 0); k <= highZ; k++) {
+        for (let j = Math.max(Math.floor((y - radius - minY) / size), 0); j <= highY; j++) {
           const row = (k * ny + j) * nx
           const first = starts[row + lowX]
           const last = starts[row + highX + 1]
