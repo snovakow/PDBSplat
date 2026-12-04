@@ -4,7 +4,9 @@
 // the entry's file defines has an operator for each copy it builds, its pieces copy by copy, each copy's in the order
 // of the structure's chains, and each copy's chains named as the RCSB's assembly files name them. A crystal's lattice
 // has an operator for each of its space group's operators in each cell of a block of cells, its pieces likewise copy
-// by copy, each copy's chains named by the group's operator and the cell, as a crystal's symmetry mates are named
+// by copy, each copy's chains named by the group's operator and the cell, as a crystal's symmetry mates are named. A
+// strand has an operator for each copy of the entry laid end to end along its duplex, each the move from one copy to
+// the next applied once more than the one before
 
 import { vdwRadii } from './elements.ts'
 import { neighbourGrid } from './neighbours.ts'
@@ -237,32 +239,77 @@ export function pieceRuns(structure: Pick<Structure, 'chains'>, pieces: PlacedPi
 const sameRotation = 1e-3
 const sameShift = 1e-2
 
+// The width of the cells shifts are sorted into to find those alike, in ångströms: wider than sameShift, so that two
+// shifts taken for the same lie in neighbouring cells
+const shiftCell = 4 * sameShift
+
 // Whether two sets of placements draw the same picture once the structure is posed by its own spread, as it's framed:
-// the same pieces, each the same runs of the same chain in the same order, each placed by the other's operator after
-// one rigid move common to all of them, which the pose takes away
+// the same pieces, each the same runs of the same chain, whatever their order, each placed by an operator of the other's
+// after one rigid move common to all of them, which the pose takes away. The pieces are matched as sets, since an
+// assembly may build in another order the copies a lattice's block builds, as one of a space group's turns about the
+// cell's origin does
 export function samePicture(structure: Pick<Structure, 'chains'>, a: Placements, b: Placements) {
-  const { pieces } = a
-  if (pieces.count !== b.pieces.count) return false
-  for (let piece = 1; piece <= pieces.count; piece++) {
-    if (pieces.chain[piece] !== b.pieces.chain[piece]) return false
-    const runsA = pieceRuns(structure, pieces, piece)
-    const runsB = pieceRuns(structure, b.pieces, piece)
-    if (runsA.length !== runsB.length) return false
-    for (let k = 0; k < runsA.length; k++) if (runsA[k] !== runsB[k]) return false
+  const count = a.pieces.count
+  if (count !== b.pieces.count) return false
+  if (count === 0) return true
+  const partOf = (placements: Placements, piece: number) =>
+    `${placements.pieces.chain[piece]}:${Array.from(pieceRuns(structure, placements.pieces, piece)).join(' ')}`
+  const operatorOf = (placements: Placements, operator: number) =>
+    Array.from(placements.operators.subarray(operator * operatorSize, (operator + 1) * operatorSize))
+  const cellOf = (shift: number) => Math.floor(shift / shiftCell)
+  // b's pieces by their part and the cell their operator's shift lies in
+  const bParts: string[] = ['']
+  const bOperators = Array.from({ length: b.operators.length / operatorSize }, (_, operator) => operatorOf(b, operator))
+  const cells = new Map<string, number[]>()
+  for (let piece = 1; piece <= count; piece++) {
+    const part = partOf(b, piece)
+    bParts.push(part)
+    const operator = bOperators[b.pieces.operator[piece]]
+    const key = `${part} ${cellOf(operator[9])} ${cellOf(operator[10])} ${cellOf(operator[11])}`
+    const found = cells.get(key)
+    if (found) found.push(piece)
+    else cells.set(key, [piece])
   }
-  const operatorOf = (placements: Placements, piece: number) => {
-    const at = placements.pieces.operator[piece] * operatorSize
-    return Array.from(placements.operators.subarray(at, at + operatorSize))
-  }
-  const move = compose(operatorOf(b, 1), invert(operatorOf(a, 1)))
-  for (let piece = 1; piece <= pieces.count; piece++) {
-    const moved = compose(move, operatorOf(a, piece))
-    const target = operatorOf(b, piece)
-    for (let k = 0; k < operatorSize; k++) {
-      if (Math.abs(moved[k] - target[k]) > (k < 9 ? sameRotation : sameShift)) return false
+  const aParts = Array.from({ length: count + 1 }, (_, piece) => (piece === 0 ? '' : partOf(a, piece)))
+  const aOperators = Array.from({ length: a.operators.length / operatorSize }, (_, operator) => operatorOf(a, operator))
+  const alike = (x: readonly number[], y: readonly number[]) =>
+    x.every((value, k) => Math.abs(value - y[k]) <= (k < 9 ? sameRotation : sameShift))
+  // Whether a move takes each of a's pieces onto one of b's, each of b's taken once
+  const matches = (move: number[]) => {
+    const taken = new Uint8Array(count + 1)
+    const moved = new Map<number, number[]>()
+    for (let piece = 1; piece <= count; piece++) {
+      const operator = a.pieces.operator[piece]
+      let placed = moved.get(operator)
+      if (!placed) {
+        placed = compose(move, aOperators[operator])
+        moved.set(operator, placed)
+      }
+      const [x, y, z] = [cellOf(placed[9]), cellOf(placed[10]), cellOf(placed[11])]
+      let found = 0
+      for (let dx = -1; dx <= 1 && !found; dx++) {
+        for (let dy = -1; dy <= 1 && !found; dy++) {
+          for (let dz = -1; dz <= 1 && !found; dz++) {
+            for (const other of cells.get(`${aParts[piece]} ${x + dx} ${y + dy} ${z + dz}`) ?? []) {
+              if (taken[other] === 0 && alike(placed, bOperators[b.pieces.operator[other]])) {
+                found = other
+                break
+              }
+            }
+          }
+        }
+      }
+      if (!found) return false
+      taken[found] = 1
     }
+    return true
   }
-  return true
+  // The move is the one that takes a's first piece onto a piece of b's of the same part, b's first tried first
+  const first = invert(aOperators[a.pieces.operator[1]])
+  for (let piece = 1; piece <= count; piece++) {
+    if (bParts[piece] === aParts[1] && matches(compose(bOperators[b.pieces.operator[piece]], first))) return true
+  }
+  return false
 }
 
 // An assembly the panel offers, by its ID, and as it's listed, such as "1: 60-meric"
@@ -271,25 +318,44 @@ export interface AssemblyChoice {
   label: string
 }
 
-const choicesFound = new WeakMap<Assemblies, AssemblyChoice[]>()
+const choicesFound = new WeakMap<Assemblies, { crystal: Crystal; choices: AssemblyChoice[] }>()
+
+// Whether placements draw the picture of a block of the crystal's lattice, as an assembly of a space group's turns
+// about the cell's origin draws its one cell. Only a block of as many pieces is built to be compared
+function drawsLattice(structure: Pick<Structure, 'crystal' | 'chains'>, placements: Placements) {
+  const crystal = crystalOf(structure)
+  if (!crystal) return false
+  const perCell = crystal.group.operators.length * structure.chains.count
+  for (let a = 1; a <= mostCells; a++) {
+    for (let b = 1; b <= mostCells; b++) {
+      for (let c = 1; c <= mostCells; c++) {
+        if (a * b * c * perCell !== placements.pieces.count) continue
+        const block = latticePlacements(structure, [a, b, c])
+        if (block && samePicture(structure, block, placements)) return true
+      }
+    }
+  }
+  return false
+}
 
 // The assemblies the panel offers beside the asymmetric unit, in the file's order: each that places something and draws
-// a picture neither the asymmetric unit nor an assembly before it does, as one that places each chain once where it
-// stands, or that moves the whole entry rigidly, draws the asymmetric unit's own. One that leaves a chain out is a
-// picture of its own. They're found once for the assemblies a structure holds
-export function assemblyChoices(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>): AssemblyChoice[] {
-  const { assemblies } = structure
-  let choices = choicesFound.get(assemblies)
-  if (choices) return choices
-  choices = []
+// a picture neither the asymmetric unit, a block of the crystal's lattice, nor an assembly before it does, as one that
+// places each chain once where it stands, or that moves the whole entry rigidly, draws the asymmetric unit's own, and
+// one made of a space group's turns about the cell's origin draws what Lattice draws on one cell. One that leaves a
+// chain out is a picture of its own. They're found once for the assemblies and the crystal a structure holds
+export function assemblyChoices(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs' | 'crystal'>): AssemblyChoice[] {
+  const { assemblies, crystal } = structure
+  const found = choicesFound.get(assemblies)
+  if (found?.crystal === crystal) return found.choices
+  const choices: AssemblyChoice[] = []
   const drawn = [plainPlacements(structure)]
   for (const { id, oligomers } of assemblies.list) {
     const placements = assemblyPlacements(structure, id)
-    if (!placements || drawn.some((other) => samePicture(structure, other, placements))) continue
+    if (!placements || drawn.some((other) => samePicture(structure, other, placements)) || drawsLattice(structure, placements)) continue
     drawn.push(placements)
     choices.push({ id, label: oligomers ? `${id}: ${oligomers}` : id })
   }
-  choicesFound.set(assemblies, choices)
+  choicesFound.set(assemblies, { crystal, choices })
   return choices
 }
 
@@ -416,17 +482,81 @@ export function latticePlacements(structure: Pick<Structure, 'crystal' | 'chains
   return placements
 }
 
-// The placements an Assembly choice and Lattice draw: the assembly's where the panel offers it; otherwise, with the
-// entry on its asymmetric unit, the crystal's lattice over the block of cells where Lattice is on, given as its block,
-// and the entry gives a crystal; and otherwise the plain entry's
+// The most copies of an entry a strand holds
+export const mostCopies = 50
+
+const strandsFound = new WeakMap<object, WeakMap<object, Map<number, Placements>>>()
+
+// An entry repeated end to end, each copy placed by the move from one copy to the next applied once more than the copy
+// before, the move's powers, the first the entry itself, or null for one copy. Each copy holds every chain whole, each
+// named by its chain and the copy's number, such as A-2. The same object comes back for the same chains, move and count
+export function strandPlacements(structure: Pick<Structure, 'chains'>, next: readonly number[], count: number): Placements | null {
+  const copies = Math.min(mostCopies, Math.max(1, Math.round(count)))
+  if (copies === 1) return null
+  const { chains } = structure
+  let byMove = strandsFound.get(chains)
+  let byCount = byMove?.get(next)
+  const known = byCount?.get(copies)
+  if (known) return known
+  const matrices: number[][] = [identity]
+  const chain: number[] = [0]
+  const operator: number[] = [0]
+  const names: string[] = ['']
+  let power = identity
+  for (let copy = 0; copy < copies; copy++) {
+    if (copy > 0) power = compose(next, power)
+    matrices.push(power)
+    for (let c = 0; c < chains.count; c++) {
+      chain.push(c)
+      operator.push(copy + 1)
+      names.push(copy === 0 ? chains.name[c] : `${chains.name[c]}-${copy + 1}`)
+    }
+  }
+  const placements: Placements = {
+    ...operatorsOf(matrices),
+    pieces: {
+      count: chain.length - 1,
+      chain: Uint32Array.from(chain),
+      operator: Uint32Array.from(operator),
+      runs: new Array<Uint32Array | null>(chain.length).fill(null),
+      names,
+    },
+    plain: false,
+    copies,
+  }
+  if (!byMove) {
+    byMove = new WeakMap()
+    strandsFound.set(chains, byMove)
+  }
+  if (!byCount) {
+    byCount = new Map()
+    byMove.set(next, byCount)
+  }
+  byCount.set(copies, placements)
+  return placements
+}
+
+// Copies of an entry laid end to end along its duplex: the move from one copy to the next, and how many
+export interface Strand {
+  next: readonly number[]
+  copies: number
+}
+
+// The placements an Assembly choice, Lattice and Copies draw: the assembly's where the panel offers it; otherwise, with
+// the entry on its asymmetric unit, the crystal's lattice over the block of cells where Lattice is on, given as its
+// block, and the entry gives a crystal; otherwise the strand of copies Copies lays where the entry holds a duplex,
+// given as its move and count; and otherwise the plain entry's
 export function placementsFor(
   structure: Pick<Structure, 'assemblies' | 'chains' | 'runs' | 'crystal'>,
   assembly: string,
   lattice: Block | null = null,
+  strand: Strand | null = null,
 ): Placements {
   const offered = assembly !== '' && assemblyChoices(structure).some((choice) => choice.id === assembly)
   if (offered) return assemblyPlacements(structure, assembly) ?? plainPlacements(structure)
-  return (lattice ? latticePlacements(structure, lattice) : null) ?? plainPlacements(structure)
+  const latticed = lattice ? latticePlacements(structure, lattice) : null
+  if (latticed) return latticed
+  return (strand ? strandPlacements(structure, strand.next, strand.copies) : null) ?? plainPlacements(structure)
 }
 
 // Writes the operator that takes what one operator places into the frame of another's: the second's inverse after the

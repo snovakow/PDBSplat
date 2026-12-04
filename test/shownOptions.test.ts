@@ -61,10 +61,12 @@ const alternates: Conformations[] = ['first', 'all']
 const assemblies = ['', '1']
 // Lattice off, and on over a block of one cell, and the counts of its cells
 const lattices = [false, true]
+// One copy, the entry alone, and a strand of several
+const copyCounts = [1, 5]
 const cellCounts: (keyof ViewOptions)[] = ['cellsA', 'cellsB', 'cellsC']
 
 // An entry that holds nothing a control acts on: one model, no alternates, no waters, no hydrogens, no ligands, no
-// assembly that draws a picture of its own and no crystal whose lattice does
+// assembly that draws a picture of its own, no crystal whose lattice does and no duplex
 const bareEntry: EntryHolds = {
   models: false,
   alternates: false,
@@ -73,10 +75,16 @@ const bareEntry: EntryHolds = {
   ligands: false,
   assemblies: false,
   lattice: false,
+  duplex: false,
 }
 
-// An entry whose crystal's lattice draws a picture of its own, and that defines no assembly that does, as 1BNA
+// An entry whose crystal's lattice draws a picture of its own, and that defines no assembly that does
 const crystalEntry: EntryHolds = { ...bareEntry, lattice: true }
+
+// A duplex in a crystal, and one solved otherwise, neither defining an assembly that draws a picture of its own, as
+// 1BNA and an NMR entry of DNA
+const duplexCrystal: EntryHolds = { ...crystalEntry, duplex: true }
+const duplexEntry: EntryHolds = { ...bareEntry, duplex: true }
 
 // An entry holding everything, its ligands in a chain its assembly leaves out, so that it holds them only while the
 // asymmetric unit is drawn: what an entry holds of its ligands follows the placements drawn
@@ -94,7 +102,9 @@ function* combinations(): Generator<ViewOptions> {
                 for (const ellipsoids of [false, true]) {
                   for (const assembly of assemblies) {
                     for (const lattice of lattices) {
-                      yield { ...defaultOptions, style, opacity, ...focus, conformations, highlight, ao, bloom, ellipsoids, assembly, lattice }
+                      for (const copies of copyCounts) {
+                        yield { ...defaultOptions, style, opacity, ...focus, conformations, highlight, ao, bloom, ellipsoids, assembly, lattice, copies }
+                      }
                     }
                   }
                 }
@@ -108,12 +118,14 @@ function* combinations(): Generator<ViewOptions> {
 }
 
 // The placements drawn: an assembly's where the entry offers one and it's chosen, and otherwise the crystal's lattice
-// over its block where the entry gives one and Lattice is on, or the entry alone
+// over its block where the entry gives one and Lattice is on, or the copies along its duplex where it holds one and
+// Copies lays more than one, or the entry alone
 function placedBy(options: ViewOptions, entry: EntryHolds) {
   const assembly = entry.assemblies ? options.assembly : ''
   if (assembly !== '') return `assembly ${assembly}`
-  const { lattice, cellsA, cellsB, cellsC } = options
-  return entry.lattice && lattice ? `lattice ${cellsA} ${cellsB} ${cellsC}` : 'entry'
+  const { lattice, cellsA, cellsB, cellsC, copies } = options
+  if (entry.lattice && lattice) return `lattice ${cellsA} ${cellsB} ${cellsC}`
+  return entry.duplex && copies > 1 ? `strand ${copies}` : 'entry'
 }
 
 // What the scene draws by, of the rules the options and the entry decide: the composite, the layers, the back shell,
@@ -144,7 +156,7 @@ void test('each control shows for its styles, and only while the other options l
   ]
   let rows = 0
   for (const options of combinations()) {
-    for (const entry of [wholeEntry, bareEntry, crystalEntry, ligandsApart(options)]) {
+    for (const entry of [wholeEntry, bareEntry, crystalEntry, duplexCrystal, duplexEntry, ligandsApart(options)]) {
       rows++
       const label = `${JSON.stringify(options)} in ${JSON.stringify(entry)}`
       const shows = (option: keyof ViewOptions) => optionShows(option, options, entry)
@@ -189,9 +201,11 @@ void test('each control shows for its styles, and only while the other options l
       // with its cells while it's on
       assert.equal(shows('lattice'), entry.lattice && (!entry.assemblies || options.assembly === ''), label)
       for (const cells of cellCounts) assert.equal(shows(cells), shows('lattice') && options.lattice, label)
+      // And Copies, for an entry holding a duplex, while the entry is drawn as its file holds it and no lattice is
+      assert.equal(shows('copies'), entry.duplex && (!entry.assemblies || options.assembly === '') && !(shows('lattice') && options.lattice), label)
     }
   }
-  assert.equal(rows, 4 * 2 * 3 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 4)
+  assert.equal(rows, 4 * 2 * 3 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 6)
 })
 
 void test('each of the four that choose the atoms shown, and the assembly, follows what the entry holds, by itself', () => {
@@ -215,6 +229,15 @@ void test('each of the four that choose the atoms shown, and the assembly, follo
   assert.equal(optionShows('lattice', defaultOptions, others), false)
   assert.equal(optionShows('lattice', defaultOptions, { ...others, lattice: true }), true)
   assert.equal(optionShows('lattice', { ...defaultOptions, assembly: '1' }, { ...others, lattice: true }), false)
+  // And Copies, which the others leave hidden, which shows for a duplex in a crystal as for one solved otherwise, and
+  // which an assembly chosen or Lattice on hides
+  assert.equal(optionShows('copies', defaultOptions, holding({ duplex: true })), true)
+  assert.equal(optionShows('copies', defaultOptions, { ...others, lattice: true }), false)
+  assert.equal(optionShows('copies', defaultOptions, { ...others, lattice: true, duplex: true }), true)
+  assert.equal(optionShows('copies', { ...defaultOptions, assembly: '1' }, { ...others, duplex: true }), false)
+  assert.equal(optionShows('copies', { ...defaultOptions, lattice: true }, { ...others, lattice: true, duplex: true }), false)
+  // Lattice left on where the entry gives no crystal is hidden, and draws nothing, so Copies shows
+  assert.equal(optionShows('copies', { ...defaultOptions, lattice: true }, holding({ duplex: true })), true)
 })
 
 void test('Lattice hides for a crystal whose space group has one operator, as its single cell is the entry alone', () => {
@@ -271,10 +294,12 @@ void test('a hidden control changes nothing that is drawn, nor which controls sh
     { cellsA: 3 },
     { cellsB: 2 },
     { cellsC: 3 },
+    { copies: 5 },
+    { copies: 1 },
   ]
   const hiddenMoves = new Set<Partial<ViewOptions>>()
   // Each entry by what it holds under the options, as an entry's ligands follow the assembly drawn
-  const entries = [() => wholeEntry, () => bareEntry, () => crystalEntry, ligandsApart]
+  const entries = [() => wholeEntry, () => bareEntry, () => crystalEntry, () => duplexCrystal, () => duplexEntry, ligandsApart]
   for (const options of combinations()) {
     for (const holdsUnder of entries) {
       const entry = holdsUnder(options)

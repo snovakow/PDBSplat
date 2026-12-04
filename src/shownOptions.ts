@@ -18,16 +18,17 @@ function shownForStyle(shownFor: ShownFor, style: Style) {
   return 'kind' in shownFor ? styleOf(style).kind === shownFor.kind : shownFor.styles.includes(style)
 }
 
-// Whether the test a control shows by holds. One on another control fails while that control is hidden, so that a
-// hidden control takes with it the controls that depend on it, as the one on what Focus leaves out does with Focus
+// Whether the test a control shows by holds. One on another control's value fails while that control is hidden, so
+// that a hidden control takes with it the controls that depend on it, as the one on what Focus leaves out does with
+// Focus; one on its being at its start holds while it's hidden, as a hidden control changes nothing drawn
 function holds(dependence: Dependence, options: ViewOptions, entry: EntryHolds): boolean {
   if ('opaque' in dependence) return isOpaque(options, entry)
   if ('outOfFocus' in dependence) return optionShows('focus', options, entry) && leavesOutOfFocus(options, entry)
-  if ('asymmetricUnit' in dependence) return !optionShows('assembly', options, entry) || options.assembly === ''
   if ('every' in dependence) return dependence.every.every((each) => holds(each, options, entry))
   if ('entryHolds' in dependence) return entry[dependence.entryHolds]
-  const { option } = dependence
+  const option = 'atStart' in dependence ? dependence.atStart : dependence.option
   if (!isOption(option)) throw new Error(`No option is named ${option}`)
+  if ('atStart' in dependence) return !optionShows(option, options, entry) || options[option] === viewOptions[option].default
   if (!optionShows(option, options, entry)) return false
   const value = options[option]
   if ('is' in dependence) return value === dependence.is

@@ -934,3 +934,42 @@ void test("an atom on a crystal's axis is drawn once, by the earliest operator, 
     assert.deepEqual(left[ion] ? [...left[ion]] : null, turnsAboutB(operator) ? [2] : null, `ion, operator ${o}`)
   })
 })
+
+void test("an assembly of a space group's turns about the cell's origin draws Lattice's one cell, and isn't offered", () => {
+  // 1SOR's assembly, an aquaporin octamer in P 4 2 2: the group's eight turns, none shifted, written in another order
+  // than the group's, with chain A copied by each. 4HK4's dimer in P 1 2 1 is the same in the group's own order
+  const quarter = [0, -1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0]
+  const turns: [string, number[]][] = [
+    ['1', identity],
+    ['2', [-1, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0]],
+    ['3', quarter],
+    ['4', [0, 1, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0]],
+    ['5', [-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0]],
+    ['6', [1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0]],
+    ['7', [0, 1, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0]],
+    ['8', [0, -1, 0, -1, 0, 0, 0, 0, -1, 0, 0, 0]],
+  ]
+  const tetragonal: Partial<Crystal> = { lengths: [65.5, 65.5, 160], angles: [90, 90, 90], spaceGroup: 'P 4 2 2' }
+  const octamer = assembliesOf([['1', '1,2,3,4,5,6,7,8', ['A']]], turns)
+  const atoms: Partial<AtomRecord>[] = [{ x: 20, y: 5, z: 30 }, { atomName: 'CB', x: 22, y: 6, z: 31 }]
+  const structure = crystalOfAtoms(atoms, tetragonal, octamer)
+  const assembly = assemblyPlacements(structure, '1')
+  const lattice = latticePlacements(structure, [1, 1, 1])
+  assert.ok(assembly && lattice)
+  assert.equal(assembly.pieces.count, lattice.pieces.count)
+  assert.equal(assemblyChoices(structure).length, 0)
+  // As a crystal not known, or with a turn shifted by a cell, it draws a picture of its own and is offered
+  assert.deepEqual(assemblyChoices(crystalOfAtoms(atoms, { ...tetragonal, spaceGroup: 'P 1' }, octamer)).map((choice) => choice.id), ['1'])
+  const shifted = turns.map(([id, matrix]): [string, number[]] => [id, id === '3' ? [...quarter.slice(0, 9), 65.5, 0, 0] : matrix])
+  const apart = assembliesOf([['1', '1,2,3,4,5,6,7,8', ['A']]], shifted)
+  assert.deepEqual(assemblyChoices(crystalOfAtoms(atoms, tetragonal, apart)).map((choice) => choice.id), ['1'])
+  // A dimer by P 1 2 1's two-fold through the cell's origin is its one cell too, and the four copies of its block of two
+  // cells along b likewise; a dimer by the same turn shifted half a cell along a, which isn't the group's, is offered
+  const twoFold = [-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0]
+  const twoFolds: Partial<Crystal> = { lengths: [52.7, 38.9, 83.1], angles: [90, 91, 90], spaceGroup: 'P 1 2 1' }
+  const dimerOf = (matrices: [string, number[]][], expression: string) => crystalOfAtoms(atoms, twoFolds, assembliesOf([['1', expression, ['A']]], matrices))
+  assert.equal(assemblyChoices(dimerOf([['1', identity], ['2', twoFold]], '1,2')).length, 0)
+  const upB = (matrix: number[]) => [...matrix.slice(0, 9), matrix[9], matrix[10] + 38.9, matrix[11]]
+  assert.equal(assemblyChoices(dimerOf([['1', identity], ['2', twoFold], ['3', upB(identity)], ['4', upB(twoFold)]], '1,2,3,4')).length, 0)
+  assert.equal(assemblyChoices(dimerOf([['1', identity], ['2', [...twoFold.slice(0, 9), 26.35, 0, 0]]], '1,2')).length, 1)
+})

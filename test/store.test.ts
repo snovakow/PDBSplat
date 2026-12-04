@@ -89,11 +89,45 @@ function assemblyOf(generators: [string, string[]][], operators: [string, number
   }
 }
 
-// Chain A copied by a half turn ten ångströms along x, which makes a dimer
-const dimer = assemblyOf([['1,2', ['A']]])
+// A chain copied by a half turn ten ångströms along x, which makes a dimer
+const dimerOf = (label: string) => assemblyOf([['1,2', [label]]])
+const dimer = dimerOf('A')
 
 // What an entry holds under its own placements, or an assembly's
 const heldBy = (structure: Structure, placements: Placements = plainPlacements(structure)) => entryHolds({ structure, placements })
+
+// An ideal duplex of four pairs of B-DNA, along an axis through the given x parallel to z: each pair a purine of chain
+// P and a pyrimidine of chain Q, in their pair's plane, their facing nitrogens 2.9 Å apart, Q's first residue pairing
+// with P's last
+function duplexAt(offset: number): Partial<AtomRecord>[] {
+  const purine: [string, number, number][] = [
+    ["O5'", -8.6, 1.4],
+    ["C5'", -7.4, 1.8],
+    ["C4'", -6.4, 0.8],
+    ["O4'", -5.2, 1],
+    ["C3'", -6.8, -0.5],
+    ["O3'", -8, -0.8],
+    ["C2'", -5.4, -1.1],
+    ["C1'", -4.5, 0],
+    ['N9', -3.5, 0],
+    ['N1', -1.45, 0],
+  ]
+  const atoms: Partial<AtomRecord>[] = []
+  const place = (x: number, y: number, pair: number) => {
+    const angle = (pair * 36 * Math.PI) / 180
+    return { x: offset + x * Math.cos(angle) - y * Math.sin(angle), y: x * Math.sin(angle) + y * Math.cos(angle), z: pair * 3.38 }
+  }
+  for (let k = 0; k < 4; k++) {
+    for (const [atomName, x, y] of purine) atoms.push({ chain: 'P', labelChain: 'P', residueName: 'DA', residueNumber: k + 1, atomName, ...place(x, y, k) })
+  }
+  for (let j = 0; j < 4; j++) {
+    for (const [name, x, y] of purine) {
+      const atomName = name === 'N9' ? 'N1' : name === 'N1' ? 'N3' : name
+      atoms.push({ chain: 'Q', labelChain: 'Q', residueName: 'DT', residueNumber: 5 + j, atomName, ...place(-x, y, 3 - j) })
+    }
+  }
+  return atoms
+}
 
 // A heavy atom, a hydrogen, a water, an alternate in a later conformation and an atom of the second model, the rows 0
 // to 4 of the structure they make in that order
@@ -191,7 +225,7 @@ void test('shownAtoms gives the same selection while the entry, Hydrogens, Water
   assert.equal(shownAtoms(useStore.getState()).count, 0)
 })
 
-void test('an entry holds models, alternates, waters, hydrogens, assemblies and a lattice by what its structure holds, and ligands by what its placements place', () => {
+void test('an entry holds models, alternates, waters, hydrogens, assemblies, a lattice and a duplex by what its structure holds, and ligands by what its placements place', () => {
   const plain = structureOf([heavy])
   assert.deepEqual(heldBy(plain), {
     models: false,
@@ -201,6 +235,7 @@ void test('an entry holds models, alternates, waters, hydrogens, assemblies and 
     ligands: false,
     assemblies: false,
     lattice: false,
+    duplex: false,
   })
   // Before an entry loads it holds none of them
   assert.deepEqual(heldBy(emptyStructure), heldBy(plain))
@@ -211,6 +246,7 @@ void test('an entry holds models, alternates, waters, hydrogens, assemblies and 
     alternate,
     later,
     { residueName: 'HEM', residueNumber: 142, polymer: false },
+    ...duplexAt(100),
   ]
   const full = structureOf(atoms, dimer, crystal)
   const holds = heldBy(full)
@@ -258,6 +294,36 @@ void test('an entry holds models, alternates, waters, hydrogens, assemblies and 
   assert.equal(latticed({ ...crystal, spaceGroup: 'P 21' }), false)
   assert.equal(latticed({ ...crystal, methods: ['SOLUTION NMR'] }), false)
   assert.equal(latticed(noCrystal), false)
+  // A duplex where its copies, laid end to end, keep clear of one another, which an atom on its axis above it doesn't
+  assert.equal(heldBy(structureOf(duplexAt(0))).duplex, true)
+  assert.equal(heldBy(structureOf([...duplexAt(0), { x: 0, y: 0, z: 14 }])).duplex, false)
+  assert.equal(heldBy(structureOf(duplexAt(0).filter((atom) => atom.chain === 'P'))).duplex, false)
+})
+
+void test('Copies lays the entry along its duplex and frames the strand, and an assembly or a lattice is drawn over it', () => {
+  const structure = structureOf(duplexAt(0), dimerOf('P'), crystal)
+  const entryBounds: StructureBounds = { center: [0, 0, 5], radius: 12, spread: [20, 0, 0, 20, 0, 4] }
+  useStore.setState({ structure, entryBounds, bounds: entryBounds, options: defaultOptions })
+  useStore.getState().setOptions({ copies: 3 })
+  const laid = useStore.getState()
+  assert.equal(laid.placements.pieces.count, 6)
+  assert.deepEqual(laid.placements.pieces.names, ['', 'P', 'Q', 'P-2', 'Q-2', 'P-3', 'Q-3'])
+  assert.ok(laid.bounds.radius > entryBounds.radius)
+  // An assembly chosen, or Lattice on, is drawn in its place, and Copies, hidden, moves nothing
+  useStore.getState().setOptions({ assembly: '1' })
+  const assembled = useStore.getState()
+  assert.equal(assembled.placements.pieces.count, 2)
+  useStore.getState().setOptions({ copies: 9 })
+  assert.equal(useStore.getState().placements, assembled.placements)
+  useStore.getState().setOptions({ assembly: '', lattice: true })
+  assert.equal(useStore.getState().placements.pieces.count, 8)
+  // Lattice off, the strand of nine; one copy, the entry alone and its own bounds
+  useStore.getState().setOptions({ lattice: false })
+  assert.equal(useStore.getState().placements.pieces.count, 18)
+  useStore.getState().setOptions({ copies: 1 })
+  assert.equal(useStore.getState().placements.plain, true)
+  assert.equal(useStore.getState().bounds, entryBounds)
+  useStore.setState({ structure: emptyStructure, entryBounds: noBounds, bounds: noBounds, options: defaultOptions })
 })
 
 void test("Lattice on builds the crystal's block and frames its bounds, an assembly chosen is drawn over it, and Lattice off draws the entry alone", () => {

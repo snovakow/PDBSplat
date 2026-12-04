@@ -36,7 +36,7 @@ export type ShownFor = 'every' | { kind: StyleKind } | { styles: readonly Style[
 
 // What an entry holds that a control acts on: more than one model, residues recorded in more than one conformation,
 // waters, hydrogens, ligands, its residues outside polymer chains other than waters, assemblies its file defines
-// that each draw a picture of their own, and a crystal whose lattice draws one
+// that each draw a picture of their own, a crystal whose lattice draws one, and a nucleic-acid duplex
 export interface EntryHolds {
   models: boolean
   alternates: boolean
@@ -45,6 +45,7 @@ export interface EntryHolds {
   ligands: boolean
   assemblies: boolean
   lattice: boolean
+  duplex: boolean
 }
 
 // An entry that holds all of them, for which no control hides by the entry
@@ -56,13 +57,15 @@ export const wholeEntry: EntryHolds = {
   ligands: true,
   assemblies: true,
   lattice: true,
+  duplex: true,
 }
 
 // What hides a control. Another control, by its key in the table: this one shows only while that control shows and its
-// value is the one given, isn't it, or is above or below it. Or what's drawn: this one shows only while everything
-// drawn hides what's behind it, only while Focus leaves atoms of the entry out of focus, or only while the entry is
-// drawn as its file holds it, Assembly hidden or on the asymmetric unit. Or the entry: this one shows only while the
-// entry holds what it acts on. Or several of these: this one shows only while each of them holds
+// value is the one given, isn't it, or is above or below it; or only while that control is hidden or at its default,
+// where it starts, as Lattice waits on the entry being drawn as its file holds it. Or what's drawn: this one shows only
+// while everything drawn hides what's behind it, or only while Focus leaves atoms of the entry out of focus. Or the
+// entry: this one shows only while the entry holds what it acts on. Or several of these: this one shows only while each
+// of them holds
 export type Dependence =
   | { option: string; is: boolean }
   | { option: string; isNot: string }
@@ -70,7 +73,7 @@ export type Dependence =
   | { option: string; below: number }
   | { opaque: true }
   | { outOfFocus: true }
-  | { asymmetricUnit: true }
+  | { atStart: string }
   | { entryHolds: keyof EntryHolds }
   | { every: readonly Dependence[] }
 
@@ -267,11 +270,25 @@ export const viewOptions = {
     label: 'Lattice',
     default: false,
     shownFor: every,
-    shownWhile: { every: [{ entryHolds: 'lattice' }, { asymmetricUnit: true }] },
+    shownWhile: { every: [{ entryHolds: 'lattice' }, { atStart: 'assembly' }] },
   }),
   cellsA: slider({ ...cells, label: 'Cells along a' }),
   cellsB: slider({ ...cells, label: 'Cells along b' }),
   cellsC: slider({ ...cells, label: 'Cells along c' }),
+  // The entry repeated end to end along its nucleic-acid duplex, as many times as the count, each copy one step of the
+  // double helix past the one before: one where it starts, the entry alone. It shows only for an entry holding a
+  // duplex, and only while the entry is drawn as its file holds it and Lattice is off, as an assembly and a lattice are
+  // pictures of their own
+  copies: slider({
+    folder: 'Atoms',
+    label: 'Copies',
+    default: 1,
+    min: 1,
+    max: 50,
+    step: 1,
+    shownFor: every,
+    shownWhile: { every: [{ entryHolds: 'duplex' }, { atStart: 'assembly' }, { atStart: 'lattice' }] },
+  }),
   // The four that choose which atoms are shown, in every style: the hydrogens, the waters, an NMR entry's models, and
   // the alternate conformations some residues have. Each shows only for an entry that holds what it chooses among,
   // as it would otherwise show the same atoms however it was set
@@ -432,6 +449,7 @@ export const defaultOptions: ViewOptions = {
   cellsA: viewOptions.cellsA.default,
   cellsB: viewOptions.cellsB.default,
   cellsC: viewOptions.cellsC.default,
+  copies: viewOptions.copies.default,
   hydrogens: viewOptions.hydrogens.default,
   waters: viewOptions.waters.default,
   models: viewOptions.models.default,
