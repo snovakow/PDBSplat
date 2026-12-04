@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.9.0 - 2026-12-03
+
+- Lattice, drawing a block of the crystal an entry was solved in, up to three unit cells along each edge
+- Each copy of a chain in a lattice named in the atom label as a symmetry mate, such as A-2_565
+
 ## 0.8.1 - 2026-12-03
 
 - Ambient occlusion steady as the view turns
