@@ -14,13 +14,15 @@ import type { LoadReport } from '../src/pdb/entryLoad.ts'
 import type { EntryReply } from '../src/pdb/entryWorker.ts'
 import { setWorkerMaker } from '../src/pdb/fetchEntry.ts'
 import type { MergedLevels } from '../src/pdb/merge.ts'
-import { assemblyPlacements, plainPlacements, type Placements } from '../src/pdb/placements.ts'
+import { assemblyPlacements, latticePlacements, plainPlacements, type Placements } from '../src/pdb/placements.ts'
 import {
   emptyStructure,
   noAssemblies,
+  noCrystal,
   StructureBuilder,
   type Assemblies,
   type AtomRecord,
+  type Crystal,
   type ShownChoice,
   type Structure,
 } from '../src/pdb/structure.ts'
@@ -60,13 +62,18 @@ const base: AtomRecord = {
   polymer: true,
 }
 
-// A structure of the atoms given, each the base atom with its changes, in order, and the assemblies its file defines
-function structureOf(atoms: Partial<AtomRecord>[], assemblies: Assemblies = noAssemblies): Structure {
+// A structure of the atoms given, each the base atom with its changes, in order, and the assemblies and the crystal its
+// file gives
+function structureOf(atoms: Partial<AtomRecord>[], assemblies: Assemblies = noAssemblies, crystal: Crystal = noCrystal): Structure {
   const builder = new StructureBuilder()
   for (const changes of atoms) builder.add({ ...base, ...changes })
   builder.setAssemblies(assemblies)
+  builder.setCrystal(crystal)
   return builder.finish()
 }
+
+// A crystal in P 21 21 21, solved by diffraction, as 1BNA's
+const crystal: Crystal = { lengths: [24.87, 40.39, 66.2], angles: [90, 90, 90], spaceGroup: 'P 21 21 21', fractional: null, methods: ['X-RAY DIFFRACTION'] }
 
 // The identity, a half turn about z, and the same turn ten ångströms along x, as a file's operators
 const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
@@ -184,7 +191,7 @@ void test('shownAtoms gives the same selection while the entry, Hydrogens, Water
   assert.equal(shownAtoms(useStore.getState()).count, 0)
 })
 
-void test('an entry holds models, alternates, waters, hydrogens and assemblies by what its structure holds, and ligands by what its placements place', () => {
+void test('an entry holds models, alternates, waters, hydrogens, assemblies and a lattice by what its structure holds, and ligands by what its placements place', () => {
   const plain = structureOf([heavy])
   assert.deepEqual(heldBy(plain), {
     models: false,
@@ -193,6 +200,7 @@ void test('an entry holds models, alternates, waters, hydrogens and assemblies b
     hydrogens: false,
     ligands: false,
     assemblies: false,
+    lattice: false,
   })
   // Before an entry loads it holds none of them
   assert.deepEqual(heldBy(emptyStructure), heldBy(plain))
@@ -204,11 +212,11 @@ void test('an entry holds models, alternates, waters, hydrogens and assemblies b
     later,
     { residueName: 'HEM', residueNumber: 142, polymer: false },
   ]
-  const full = structureOf(atoms, dimer)
+  const full = structureOf(atoms, dimer, crystal)
   const holds = heldBy(full)
   assert.deepEqual(holds, wholeEntry)
   assert.equal(heldBy(full), holds)
-  assert.notEqual(heldBy(structureOf(atoms, dimer)), holds)
+  assert.notEqual(heldBy(structureOf(atoms, dimer, crystal)), holds)
   // Each by its own atoms alone
   const alone = (atom: Partial<AtomRecord>) => heldBy(structureOf([atom]))
   assert.equal(alone(hydrogen).hydrogens, true)
@@ -242,6 +250,49 @@ void test('an entry holds models, alternates, waters, hydrogens and assemblies b
   assert.equal(assembled(assemblyOf([['3', ['A', 'B']]])), false)
   assert.equal(assembled(assemblyOf([['1,2', ['C']]])), false)
   assert.equal(assembled(noAssemblies), false)
+  // A lattice where the entry was solved as a crystal in a group of more than one operator, whatever's placed
+  const latticed = (given: Crystal) => heldBy(structureOf([heavy], noAssemblies, given)).lattice
+  assert.equal(latticed(crystal), true)
+  assert.equal(heldBy(structureOf(twoChains, dimer, crystal), assemblyPlacements(structureOf(twoChains, dimer, crystal), '1') ?? undefined).lattice, true)
+  assert.equal(latticed({ ...crystal, spaceGroup: 'P 1' }), false)
+  assert.equal(latticed({ ...crystal, spaceGroup: 'P 21' }), false)
+  assert.equal(latticed({ ...crystal, methods: ['SOLUTION NMR'] }), false)
+  assert.equal(latticed(noCrystal), false)
+})
+
+void test("Lattice on builds the crystal's block and frames its bounds, an assembly chosen is drawn over it, and Lattice off draws the entry alone", () => {
+  const structure = structureOf([heavy, { atomName: 'CB', x: 3 }], dimer, crystal)
+  const entryBounds: StructureBounds = { center: [1.5, 0, 0], radius: 3.2, spread: [2.25, 0, 0, 0, 0, 0] }
+  useStore.setState({ structure, entryBounds, bounds: entryBounds, options: defaultOptions })
+  useStore.getState().setOptions({ lattice: true })
+  const latticed = useStore.getState()
+  assert.equal(latticed.placements, latticePlacements(structure, [1, 1, 1]))
+  assert.equal(latticed.placements.pieces.count, 4)
+  assert.ok(latticed.bounds.radius > entryBounds.radius)
+  // More cells, a larger block
+  useStore.getState().setOptions({ cellsA: 3, cellsB: 2 })
+  assert.equal(useStore.getState().placements, latticePlacements(structure, [3, 2, 1]))
+  assert.equal(useStore.getState().placements.pieces.count, 24)
+  // An assembly chosen is drawn in its place, where Lattice and its cells, hidden, move nothing, and the asymmetric
+  // unit again builds the lattice
+  useStore.getState().setOptions({ assembly: '1' })
+  const assembled = useStore.getState()
+  assert.equal(assembled.placements.pieces.count, 2)
+  useStore.getState().setOptions({ lattice: false })
+  useStore.getState().setOptions({ lattice: true, cellsC: 2 })
+  assert.equal(useStore.getState().placements, assembled.placements)
+  assert.equal(useStore.getState().bounds, assembled.bounds)
+  useStore.getState().setOptions({ assembly: '', cellsC: 1 })
+  assert.equal(useStore.getState().placements.pieces.count, 24)
+  // Off, the entry alone and its own bounds, which more cells then leave as they are
+  useStore.getState().setOptions({ lattice: false })
+  const off = useStore.getState()
+  assert.equal(off.placements.plain, true)
+  assert.equal(off.bounds, entryBounds)
+  useStore.getState().setOptions({ cellsC: 3 })
+  assert.equal(useStore.getState().placements, off.placements)
+  assert.equal(useStore.getState().bounds, entryBounds)
+  useStore.setState({ structure: emptyStructure, entryBounds: noBounds, bounds: noBounds, options: defaultOptions })
 })
 
 void test('an assembly chosen places the pieces and frames their bounds, and a new entry starts on the asymmetric unit', () => {

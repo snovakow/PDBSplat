@@ -7,7 +7,7 @@ import type { Burial } from './pdb/burial.ts'
 import type { LoadProgress } from './pdb/entryLoad.ts'
 import { fetchEntry, isAbort, mergeEntry, settleMerges, type Entry, type Loaded } from './pdb/fetchEntry.ts'
 import { remergeChanged, type MergedLevels } from './pdb/merge.ts'
-import { assemblyChoices, placedBounds, placementsFor, type Placements } from './pdb/placements.ts'
+import { assemblyChoices, crystalOf, placedBounds, placementsFor, type Block, type Placements } from './pdb/placements.ts'
 import {
   defaultAtoms,
   emptyStructure,
@@ -201,8 +201,8 @@ let lastHeld: { structure: Structure; placements: Placements; holds: EntryHolds 
 
 // What the entry holds that a control acts on: more than one model, atoms recorded in alternate positions, waters and
 // hydrogens, as its structure counted them; ligands among the atoms its placements place; and assemblies that draw a
-// picture of their own, which its file defines and a structure holds once all of it has arrived. Before an entry loads
-// it holds none of them
+// picture of their own, which its file defines, and a crystal whose lattice draws one, which its file gives, both of
+// which a structure holds once all of it has arrived. Before an entry loads it holds none of them
 export function entryHolds({ structure, placements }: Pick<State, 'structure' | 'placements'>): EntryHolds {
   if (lastHeld && lastHeld.structure === structure && lastHeld.placements === placements) return lastHeld.holds
   const { tallies } = structure
@@ -213,6 +213,7 @@ export function entryHolds({ structure, placements }: Pick<State, 'structure' | 
     hydrogens: tallies.hydrogens > 0,
     ligands: hasLigands(structure, placements),
     assemblies: assemblyChoices(structure).length > 0,
+    lattice: crystalOf(structure) !== null,
   }
   // A later snapshot of an entry as it arrives mostly holds what the one before did, which then comes back as it was
   const held = structure.arrival !== null && lastHeld?.structure.arrival === structure.arrival ? lastHeld.holds : undefined
@@ -223,7 +224,8 @@ export function entryHolds({ structure, placements }: Pick<State, 'structure' | 
     held.waters === holds.waters &&
     held.hydrogens === holds.hydrogens &&
     held.ligands === holds.ligands &&
-    held.assemblies === holds.assemblies
+    held.assemblies === holds.assemblies &&
+    held.lattice === holds.lattice
   const kept = same ? held : holds
   lastHeld = { structure, placements, holds: kept }
   return kept
@@ -256,7 +258,8 @@ interface State {
   // copies its placements place, which the view is framed by; and the entry's own
   bounds: StructureBounds
   entryBounds: StructureBounds
-  // Where the entry's pieces are placed: the plain entry's chains where they stand, or an assembly Assembly chooses
+  // Where the entry's pieces are placed: the plain entry's chains where they stand, an assembly Assembly chooses, or a
+  // block of the crystal's lattice Lattice builds
   placements: Placements
   // The latest load, and its message if it failed, and how far it has come while it's under way
   status: Status
@@ -287,24 +290,48 @@ interface State {
 // Each load's number, so that a superseded load's progress, which may still be on its way, changes nothing
 let loads = 0
 
-// The placements an Assembly choice draws for a structure, and the bounds of what they draw: the entry's own for the
-// plain entry's, and otherwise those of the copies of its atoms at their defaults
-function placedState(structure: Structure, assembly: string, entryBounds: StructureBounds) {
-  const placements = placementsFor(structure, assembly)
-  const bounds = placements.plain ? entryBounds : placedBounds(structure, defaultAtoms(structure), placements)
-  return { placements, bounds }
+// The options that choose where the pieces are placed
+type Placing = Pick<ViewOptions, 'assembly' | 'lattice' | 'cellsA' | 'cellsB' | 'cellsC'>
+
+// The block of cells Lattice builds, or null while it's off
+function latticeBlock({ lattice, cellsA, cellsB, cellsC }: Placing): Block | null {
+  return lattice ? [cellsA, cellsB, cellsC] : null
+}
+
+// Whether two sets of options place the pieces alike
+function samePlacing(a: Placing, b: Placing) {
+  return a.assembly === b.assembly && a.lattice === b.lattice && a.cellsA === b.cellsA && a.cellsB === b.cellsB && a.cellsC === b.cellsC
+}
+
+// The placements Assembly and Lattice draw for a structure
+function placementsOf(structure: Structure, placing: Placing) {
+  return placementsFor(structure, placing.assembly, latticeBlock(placing))
+}
+
+// The bounds of what placements draw: the entry's own for the plain entry's, and otherwise those of the copies of its
+// atoms at their defaults
+function boundsOf(structure: Structure, placements: Placements, entryBounds: StructureBounds) {
+  return placements.plain ? entryBounds : placedBounds(structure, defaultAtoms(structure), placements)
+}
+
+// The placements Assembly and Lattice draw for a structure, and the bounds of what they draw
+function placedState(structure: Structure, placing: Placing, entryBounds: StructureBounds) {
+  const placements = placementsOf(structure, placing)
+  return { placements, bounds: boundsOf(structure, placements, entryBounds) }
 }
 
 // The store's entry once a load has given it, whole or as far as it has arrived. A later batch of the entry shown keeps
 // the model played, the atoms hovered and picked, the burial and the assembly; any other entry starts on its first
-// model with none, on its asymmetric unit. The entry already shown, as the load's end gives the last batch again, keeps
-// the blobs merged for it since, and its placements
+// model with none, on its asymmetric unit, with Lattice as it was, built where the entry gives a crystal. The entry
+// already shown, as the load's end gives the last batch again, keeps the blobs merged for it since, and its placements
 function arrivedState(state: State, { entry, merged, bounds, burial }: Loaded): Partial<State> {
   const { models } = entry
   const grown = entry.arrival !== null && state.structure.arrival === entry.arrival
   const assembly = grown || state.structure === entry ? state.options.assembly : ''
   const placed =
-    state.structure === entry && state.entryBounds === bounds ? { placements: state.placements, bounds: state.bounds } : placedState(entry, assembly, bounds)
+    state.structure === entry && state.entryBounds === bounds
+      ? { placements: state.placements, bounds: state.bounds }
+      : placedState(entry, { ...state.options, assembly }, bounds)
   return {
     id: entry.id,
     title: entry.title,
@@ -340,14 +367,18 @@ export const useStore = create<State>()((set, get) => ({
   hoveredPiece: 0,
   pickedPiece: 0,
   picks: [],
-  // Unchanged values keep the same options object, so the scene doesn't rebuild for nothing. A new assembly places the
-  // pieces anew, and the atoms hovered and picked are no longer in the pieces they were
+  // Unchanged values keep the same options object, so the scene doesn't rebuild for nothing. A new assembly or lattice
+  // places the pieces anew, and the atoms hovered and picked are no longer in the pieces they were; a change of Lattice
+  // or its cells that leaves the placements as they were, as while an assembly is drawn, places nothing
   setOptions: (changes) =>
     set((state) => {
       const options = { ...state.options, ...changes }
       if (shallow(options, state.options)) return state
-      if (options.assembly === state.options.assembly) return { options }
-      return { options, ...placedState(state.structure, options.assembly, state.entryBounds), hoveredPiece: 0, pickedPiece: 0 }
+      if (samePlacing(options, state.options)) return { options }
+      const placements = placementsOf(state.structure, options)
+      if (placements === state.placements) return { options }
+      const bounds = boundsOf(state.structure, placements, state.entryBounds)
+      return { options, placements, bounds, hoveredPiece: 0, pickedPiece: 0 }
     }),
   nextModel: () =>
     set((state) => {

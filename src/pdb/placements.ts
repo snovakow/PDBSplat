@@ -2,12 +2,15 @@
 // and the pieces, each one chain of the structure under one operator, holding those of the chain's runs the operator
 // is applied to. A plain entry has the identity alone and a piece for each chain, which holds all of it. An assembly
 // the entry's file defines has an operator for each copy it builds, its pieces copy by copy, each copy's in the order
-// of the structure's chains, and each copy's chains named as the RCSB's assembly files name them
+// of the structure's chains, and each copy's chains named as the RCSB's assembly files name them. A crystal's lattice
+// has an operator for each of its space group's operators in each cell of a block of cells, its pieces likewise copy
+// by copy, each copy's chains named by the group's operator and the cell, as a crystal's symmetry mates are named
 
 import { vdwRadii } from './elements.ts'
 import { neighbourGrid } from './neighbours.ts'
 import type { Spread, StructureBounds } from './bounds.ts'
-import type { Assemblies, Structure } from './structure.ts'
+import { spaceGroupNamed, type SpaceGroup } from './spaceGroups.ts'
+import type { Assemblies, Crystal, Structure } from './structure.ts'
 
 // The floats of an operator: its rotation's nine numbers by rows, then its shift's three
 export const operatorSize = 12
@@ -115,7 +118,7 @@ export function expandExpression(expression: string): string[][] {
 }
 
 // An operator composed with another, a·b, which applies b first
-function compose(a: readonly number[], b: readonly number[]): number[] {
+export function compose(a: readonly number[], b: readonly number[]): number[] {
   const out = new Array<number>(operatorSize)
   for (let row = 0; row < 3; row++) {
     for (let column = 0; column < 3; column++) {
@@ -128,7 +131,7 @@ function compose(a: readonly number[], b: readonly number[]): number[] {
 }
 
 // An operator's inverse, by the rotation's adjugate, as a file's rotation may not be orthonormal to its last digit
-function invert(m: readonly number[]): number[] {
+export function invert(m: readonly number[]): number[] {
   const [a, b, c, d, e, f, g, h, i] = m
   const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
   const r = [e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d].map(
@@ -153,8 +156,24 @@ function knownOperators(assemblies: Assemblies) {
 // the label chains every generator that builds it lists. A copy built by an operator that isn't known is left out.
 // Each copy's pieces are its chains in the structure's order, each holding the runs of its label chains, and named as
 // the RCSB's assembly files name a copy's chains: the first copy's by their own names, and each later copy's by its
-// own followed by the IDs of the operators it's composed of, such as A-2 or A-1-62
+// own followed by the IDs of the operators it's composed of, such as A-2 or A-1-62. The same object comes back for the
+// same chains and assembly
 export function assemblyPlacements(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, id: string): Placements | null {
+  let byId = assembliesFound.get(structure.chains)
+  if (byId?.assemblies !== structure.assemblies) {
+    byId = { assemblies: structure.assemblies, found: new Map() }
+    assembliesFound.set(structure.chains, byId)
+  }
+  const known = byId.found.get(id)
+  if (known !== undefined) return known
+  const placements = makeAssembly(structure, id)
+  byId.found.set(id, placements)
+  return placements
+}
+
+const assembliesFound = new WeakMap<object, { assemblies: Assemblies; found: Map<string, Placements | null> }>()
+
+function makeAssembly(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, id: string): Placements | null {
   const { assemblies, chains, runs } = structure
   const known = knownOperators(assemblies)
   const copies = new Map<string, { matrix: number[]; labels: Set<string> }>()
@@ -274,11 +293,140 @@ export function assemblyChoices(structure: Pick<Structure, 'assemblies' | 'chain
   return choices
 }
 
-// The placements an Assembly choice draws: the assembly's where the panel offers it, and otherwise, as for the
-// asymmetric unit, the plain entry's
-export function placementsFor(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, assembly: string): Placements {
+// The methods of an experiment on a crystal, whose cell and space group are the crystal's. An entry solved otherwise,
+// by NMR or electron microscopy, may still write a cell of 1 Å in P 1, which is no crystal
+const crystalMethods = new Set(['X-RAY DIFFRACTION', 'NEUTRON DIFFRACTION', 'ELECTRON CRYSTALLOGRAPHY', 'POWDER DIFFRACTION'])
+
+// The least volume a cell of edges of one ångström may have, as a share of the cube's, for it to be taken for one: a
+// cell flattened to none comes out a rounding above nought, and the flattest crystal's is above a tenth
+const leastVolume = 1e-6
+
+// The matrix and shift that take a place in ångströms to its place in the cell's edges, as the PDB builds them from a
+// cell: a along x, b in the xy plane, and c making the rest, the inverse of the matrix whose columns are the edges.
+// Null for a cell with no volume, or with a number missing
+export function fractionalOf(lengths: readonly number[], angles: readonly number[]): number[] | null {
+  const [a, b, c] = lengths
+  const [cosAlpha, cosBeta, cosGamma] = angles.map((angle) => Math.cos((angle * Math.PI) / 180))
+  const sinGamma = Math.sin((angles[2] * Math.PI) / 180)
+  const volume = Math.sqrt(1 - cosAlpha ** 2 - cosBeta ** 2 - cosGamma ** 2 + 2 * cosAlpha * cosBeta * cosGamma)
+  if (!(a > 0 && b > 0 && c > 0 && volume > leastVolume && sinGamma > 0)) return null
+  const edges = [a, b * cosGamma, c * cosBeta, 0, b * sinGamma, (c * (cosAlpha - cosBeta * cosGamma)) / sinGamma, 0, 0, (c * volume) / sinGamma, 0, 0, 0]
+  return invert(edges)
+}
+
+// Whether a matrix and shift can be inverted, as one whose numbers are all finite and whose rotation has volume can
+function invertible(m: readonly number[]) {
+  const [a, b, c, d, e, f, g, h, i] = m
+  const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+  return m.every(Number.isFinite) && Math.abs(det) > 0
+}
+
+// A crystal whose lattice can be built: its space group, and the matrices and shifts that take a place in ångströms to
+// its place in the cell's edges and back
+export interface KnownCrystal {
+  group: SpaceGroup
+  fractional: number[]
+  cartesian: number[]
+}
+
+const crystalsFound = new WeakMap<Crystal, KnownCrystal | null>()
+
+// The crystal an entry's file gives, where its lattice draws a picture of its own: an entry solved as a crystal, its
+// space group one the table knows with more than one operator, as a lattice of one operator's copies on a single cell
+// draws what the entry alone does, and a cell with volume. The file's own fractional transform is taken where it gives
+// one, as the word on where its atoms lie in the cell, and one built from the cell otherwise. Null for any other
+export function crystalOf(structure: Pick<Structure, 'crystal'>): KnownCrystal | null {
+  const { crystal } = structure
+  const known = crystalsFound.get(crystal)
+  if (known !== undefined) return known
+  const group = spaceGroupNamed(crystal.spaceGroup)
+  const solved = crystal.methods.some((method) => crystalMethods.has(method.toUpperCase()))
+  const fromCell = fractionalOf(crystal.lengths, crystal.angles)
+  const own = crystal.fractional && invertible(crystal.fractional) ? crystal.fractional : null
+  const fractional = own ?? fromCell
+  const found = group && group.operators.length > 1 && solved && fromCell && fractional ? { group, fractional, cartesian: invert(fractional) } : null
+  crystalsFound.set(crystal, found)
+  return found
+}
+
+// The cells a lattice's block holds along each of the cell's edges, a, b and c, and the most along any
+export type Block = readonly [number, number, number]
+const mostCells = 3
+
+const latticesFound = new WeakMap<object, Map<string, Placements | null>>()
+
+// A crystal's lattice over a block of cells, or null where the entry gives no crystal: a copy for each of the space
+// group's operators in each cell of the block, the cells with their place along c changing fastest and along a slowest,
+// and the operators in the group's order within each, the first the entry itself. A copy's operator is the group's on
+// the places in the cell's edges, shifted by its cell, taken there and back by the fractional transform; its shift is
+// never brought into the cell, so that each operator's copies stand in a block of their own, as the operator puts them.
+// Each copy holds every chain whole, each named as a crystal's symmetry mate is, by its chain, the operator's number
+// and the cell, from 555 for the first along each edge, such as A-2_565. The same object comes back for the same chains
+// and block
+export function latticePlacements(structure: Pick<Structure, 'crystal' | 'chains'>, block: Block): Placements | null {
+  const { chains } = structure
+  const crystal = crystalOf(structure)
+  if (!crystal) return null
+  const cells = block.map((count) => Math.min(mostCells, Math.max(1, Math.round(count))))
+  const key = `${cells.join(' ')} ${structure.crystal.spaceGroup}`
+  let byBlock = latticesFound.get(chains)
+  const known = byBlock?.get(key)
+  if (known !== undefined) return known
+  const { group, fractional, cartesian } = crystal
+  const matrices: number[][] = [identity]
+  const chain: number[] = [0]
+  const operator: number[] = [0]
+  const names: string[] = ['']
+  for (let i = 0; i < cells[0]; i++) {
+    for (let j = 0; j < cells[1]; j++) {
+      for (let k = 0; k < cells[2]; k++) {
+        group.operators.forEach((within, o) => {
+          const first = i === 0 && j === 0 && k === 0 && o === 0
+          const shifted = [...within.slice(0, 9), within[9] + i, within[10] + j, within[11] + k]
+          matrices.push(first ? identity : compose(cartesian, compose(shifted, fractional)))
+          for (let c = 0; c < chains.count; c++) {
+            chain.push(c)
+            operator.push(matrices.length - 1)
+            names.push(first ? chains.name[c] : `${chains.name[c]}-${o + 1}_${5 + i}${5 + j}${5 + k}`)
+          }
+        })
+      }
+    }
+  }
+  const placements: Placements | null =
+    chain.length === 1
+      ? null
+      : {
+          ...operatorsOf(matrices),
+          pieces: {
+            count: chain.length - 1,
+            chain: Uint32Array.from(chain),
+            operator: Uint32Array.from(operator),
+            runs: new Array<Uint32Array | null>(chain.length).fill(null),
+            names,
+          },
+          plain: false,
+          copies: matrices.length - 1,
+        }
+  if (!byBlock) {
+    byBlock = new Map()
+    latticesFound.set(chains, byBlock)
+  }
+  byBlock.set(key, placements)
+  return placements
+}
+
+// The placements an Assembly choice and Lattice draw: the assembly's where the panel offers it; otherwise, with the
+// entry on its asymmetric unit, the crystal's lattice over the block of cells where Lattice is on, given as its block,
+// and the entry gives a crystal; and otherwise the plain entry's
+export function placementsFor(
+  structure: Pick<Structure, 'assemblies' | 'chains' | 'runs' | 'crystal'>,
+  assembly: string,
+  lattice: Block | null = null,
+): Placements {
   const offered = assembly !== '' && assemblyChoices(structure).some((choice) => choice.id === assembly)
-  return (offered ? assemblyPlacements(structure, assembly) : null) ?? plainPlacements(structure)
+  if (offered) return assemblyPlacements(structure, assembly) ?? plainPlacements(structure)
+  return (lattice ? latticePlacements(structure, lattice) : null) ?? plainPlacements(structure)
 }
 
 // Writes the operator that takes what one operator places into the frame of another's: the second's inverse after the

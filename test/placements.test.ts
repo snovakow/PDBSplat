@@ -9,7 +9,10 @@ import {
   assemblyChoices,
   assemblyPlacements,
   copiesLeftOut,
+  crystalOf,
   expandExpression,
+  fractionalOf,
+  latticePlacements,
   operatorSize,
   placeCovariance,
   placedBounds,
@@ -22,9 +25,11 @@ import {
 import {
   defaultAtoms,
   noAssemblies,
+  noCrystal,
   StructureBuilder,
   type Assemblies,
   type AtomRecord,
+  type Crystal,
   type ShownChoice,
   type Structure,
 } from '../src/pdb/structure.ts'
@@ -39,7 +44,7 @@ import { SplatContent } from '../src/viewer/splatContent.ts'
 // The placements: the operator expressions an assembly's generators write, the copies they build and the order their
 // operators are composed in, the plain entry's, an operator's turn of a covariance, the choices Assembly offers, the
 // bounds of what's placed, a pick on a copy, a copy's sphere, the part a piece draws where it holds only some of its
-// chain's runs, and the atoms the operators put at one place, drawn once
+// chain's runs, the atoms the operators put at one place, drawn once, and a crystal's lattice over a block of cells
 
 const base: AtomRecord = {
   x: 0,
@@ -793,4 +798,139 @@ void test("two models' copies at one place are drawn once with every model shown
   assert.deepEqual(leftOut(structure, placements, every), [null, null, null, [4], [9]])
   assert.equal(placesOf(structure, placements, every).count, 4 * 5 - 2)
   assert.equal(contentOf(structure, placements, every).countAt(0), 4 * 5 - 2)
+})
+
+// A structure of the atoms given, in a crystal as its file gives it, and the assemblies its file defines
+function crystalOfAtoms(atoms: Partial<AtomRecord>[], crystal: Partial<Crystal>, assemblies: Assemblies = noAssemblies): Structure {
+  const builder = new StructureBuilder()
+  for (const changes of atoms) builder.add({ ...base, ...changes })
+  builder.setAssemblies(assemblies)
+  builder.setCrystal({ ...noCrystal, methods: ['X-RAY DIFFRACTION'], ...crystal })
+  return builder.finish()
+}
+
+// 1BNA's crystal, orthorhombic in P 21 21 21, and a monoclinic one in P 1 21 1 whose c leans from a by 100°
+const orthorhombic: Partial<Crystal> = { lengths: [24.87, 40.39, 66.2], angles: [90, 90, 90], spaceGroup: 'P 21 21 21' }
+const monoclinic: Partial<Crystal> = { lengths: [30, 40, 50], angles: [90, 100, 90], spaceGroup: 'P 1 21 1' }
+
+void test("a lattice is a copy for each of the group's operators in each cell of the block, the first the entry itself", () => {
+  const structure = crystalOfAtoms([{}, { chain: 'B', labelChain: 'B', x: 4 }], orthorhombic)
+  const lattice = latticePlacements(structure, [3, 2, 1])
+  assert.ok(lattice)
+  // Six cells of four operators, each copy holding both chains whole, and an identity for the piece that's none
+  assert.equal(lattice.operators.length / operatorSize, 1 + 24)
+  assert.equal(lattice.pieces.count, 48)
+  assert.equal(lattice.copies, 24)
+  assert.equal(lattice.plain, false)
+  assert.ok(lattice.pieces.runs.every((runs) => runs === null))
+  assert.deepEqual([...lattice.identities.slice(0, 3)], [1, 1, 0])
+  // Named as symmetry mates are, by the operator and the cell, 555 the first along each edge
+  assert.deepEqual(lattice.pieces.names.slice(0, 5), ['', 'A', 'B', 'A-2_555', 'B-2_555'])
+  assert.equal(lattice.pieces.names[48], 'B-4_765')
+  // The same object for the same block, and none for a crystal not known
+  assert.equal(latticePlacements(structure, [3, 2, 1]), lattice)
+  assert.equal(latticePlacements(crystalOfAtoms([{}], { ...orthorhombic, spaceGroup: 'P 21' }), [3, 2, 1]), null)
+})
+
+void test("a lattice's operators in ångströms, for an orthorhombic cell and a monoclinic one", () => {
+  const [a, b, c] = orthorhombic.lengths ?? []
+  const lattice = latticePlacements(crystalOfAtoms([{}], orthorhombic), [3, 2, 1])
+  assert.ok(lattice)
+  // The block's cells, their place along c changing fastest and along a slowest; within each, the group's operators in
+  // the table's order, which the composition of each copy is read from
+  const group = crystalOf(crystalOfAtoms([{}], orthorhombic))?.group
+  assert.ok(group)
+  const point = [1.5, -2.25, 3]
+  for (let cell = 0; cell < 6; cell++) {
+    const i = Math.floor(cell / 2)
+    const j = cell % 2
+    group.operators.forEach((operator, o) => {
+      const copy = 1 + cell * 4 + o
+      // Each axis of the cell is one of the scene's, so the group's operator acts on the coordinates over each edge
+      const fraction = [point[0] / a, point[1] / b, point[2] / c]
+      const moved = [0, 1, 2].map((row) => operator[row * 3] * fraction[0] + operator[row * 3 + 1] * fraction[1] + operator[row * 3 + 2] * fraction[2] + operator[9 + row])
+      const expected = [(moved[0] + i) * a, (moved[1] + j) * b, moved[2] * c]
+      assertClose(placedBy(lattice, copy, point), expected, 1e-9, `cell ${i} ${j}, operator ${o}`)
+    })
+  }
+  // P 21 21 21's second operator in the second cell along a, as 1BNA's crystal packs its duplexes: a half turn about
+  // c, half a cell along c, and a cell and a half along a
+  const second = 1 + 2 * 4 + group.operators.findIndex((operator) => operator.join(' ') === '-1 0 0 0 -1 0 0 0 1 0.5 0 0.5')
+  assertClose(Array.from(lattice.operators.subarray(second * operatorSize, (second + 1) * operatorSize)), [-1, 0, 0, 0, -1, 0, 0, 0, 1, 1.5 * a, 0, c / 2], 1e-9)
+  // The monoclinic screw in the second cell along b is a half turn about b, and a shift of a cell and a half along it,
+  // b lying along y as c leans in the xz plane
+  const leaning = latticePlacements(crystalOfAtoms([{}], monoclinic), [1, 2, 1])
+  assert.ok(leaning)
+  assert.equal(leaning.pieces.count, 4)
+  assertClose(Array.from(leaning.operators.subarray(4 * operatorSize, 5 * operatorSize)), [-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 60, 0], 1e-9)
+  // Its cell along b holds the entry moved by b
+  assertClose(Array.from(leaning.operators.subarray(3 * operatorSize, 4 * operatorSize)), [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 40, 0], 1e-9)
+})
+
+void test("a crystal is known where the entry was solved as one, its group has more than one operator, and its cell has volume, by the file's own transform where it gives one", () => {
+  const known = (crystal: Partial<Crystal>) => crystalOf(crystalOfAtoms([{}], crystal))
+  assert.ok(known(orthorhombic))
+  assert.equal(known({ ...orthorhombic, spaceGroup: '' }), null)
+  assert.equal(known({ ...orthorhombic, spaceGroup: 'P 2 2 2 1' }), null)
+  // A group of one operator, whose single cell is the entry alone, as an NMR or electron microscopy entry writes
+  assert.equal(known({ ...orthorhombic, spaceGroup: 'P 1' }), null)
+  assert.equal(known({ ...orthorhombic, methods: ['SOLUTION NMR'] }), null)
+  assert.equal(known({ ...orthorhombic, methods: ['ELECTRON MICROSCOPY'] }), null)
+  assert.ok(known({ ...orthorhombic, methods: ['X-RAY DIFFRACTION', 'NEUTRON DIFFRACTION'] }))
+  assert.ok(known({ ...orthorhombic, methods: ['ELECTRON CRYSTALLOGRAPHY'] }))
+  assert.equal(known({ ...orthorhombic, lengths: [24.87, NaN, 66.2] }), null)
+  // The file's own transform, here one shifted a tenth of a cell along a, is taken over the cell's
+  const fromCell = fractionalOf(orthorhombic.lengths ?? [], orthorhombic.angles ?? [])
+  assert.ok(fromCell)
+  assert.deepEqual(known(orthorhombic)?.fractional, fromCell)
+  const shifted = [...fromCell.slice(0, 9), 0.1, 0, 0]
+  const own = known({ ...orthorhombic, fractional: shifted })
+  assert.deepEqual(own?.fractional, shifted)
+  // so that the half turn about c lies where the file puts the cell's origin, 2.487 Å back along a
+  const lattice = latticePlacements(crystalOfAtoms([{}], { ...orthorhombic, fractional: shifted }), [1, 1, 1])
+  assert.ok(lattice && own)
+  const turned = 1 + own.group.operators.findIndex((operator) => operator.join(' ') === '-1 0 0 0 -1 0 0 0 1 0.5 0 0.5')
+  assertClose(placedBy(lattice, turned, [-2.487, 0, 0]), [24.87 / 2 - 2.487, 0, 33.1], 1e-9)
+  // A transform the file gives that can't be inverted is passed over for the cell's
+  assert.deepEqual(known({ ...orthorhombic, fractional: new Array<number>(12).fill(0) })?.fractional, fromCell)
+})
+
+void test('Lattice draws while the entry is on its asymmetric unit, and an assembly offered is drawn over it', () => {
+  const structure = crystalOfAtoms([{}], orthorhombic, assembliesOf([['1', '(1,2)', ['A']]], [['1', identity], ['2', shiftedTurn]]))
+  assert.equal(placementsFor(structure, ''), plainPlacements(structure))
+  assert.equal(placementsFor(structure, '', [2, 1, 1]), latticePlacements(structure, [2, 1, 1]))
+  assert.equal(placementsFor(structure, '1', [2, 1, 1]).pieces.count, 2)
+  // The same object, whatever the block, so that a hidden Lattice places nothing anew
+  assert.equal(placementsFor(structure, '1', [2, 1, 1]), placementsFor(structure, '1', [3, 3, 3]))
+  assert.equal(placementsFor(structure, '1'), assemblyPlacements(structure, '1'))
+  // An assembly not offered is drawn as the asymmetric unit, so Lattice builds
+  assert.equal(placementsFor(structure, '7', [2, 1, 1]), latticePlacements(structure, [2, 1, 1]))
+  // A crystal not known draws the entry alone
+  const unknown = crystalOfAtoms([{}], { ...orthorhombic, spaceGroup: 'P 1' })
+  assert.equal(placementsFor(unknown, '', [3, 3, 3]), plainPlacements(unknown))
+})
+
+void test("an atom on a crystal's axis is drawn once, by the earliest operator, and its copies are left out", () => {
+  // C 1 2 1's two-fold lies along b through the origin, so an ion on it is its own copy, as it is again with the
+  // centring's half of a and b; the protein beside it is not
+  const atoms: Partial<AtomRecord>[] = [
+    { x: 6, y: 2, z: 7 },
+    { x: 7, y: 3, z: 8, atomName: 'CB' },
+    { chain: 'B', labelChain: 'B', residueName: 'ZN', element: 'ZN', atomName: 'ZN', polymer: false, x: 0, y: 5, z: 0 },
+  ]
+  const structure = crystalOfAtoms(atoms, { lengths: [40, 30, 50], angles: [90, 95, 90], spaceGroup: 'C 1 2 1' })
+  const lattice = latticePlacements(structure, [1, 1, 1])
+  assert.ok(lattice)
+  assert.equal(lattice.pieces.count, 8)
+  const shown = new Uint8Array(3).fill(1)
+  const left = copiesLeftOut(structure, lattice, shown)
+  const group = crystalOf(structure)?.group
+  assert.ok(group)
+  // The ion's pieces under the operators that keep it on the axis, past the first of each pair, leave it out
+  const turnsAboutB = (operator: readonly number[]) => operator[0] === -1 && operator[4] === 1 && operator[8] === -1
+  group.operators.forEach((operator, o) => {
+    const ion = 2 + o * 2
+    assert.deepEqual(left[ion - 1], null, `chain A, operator ${o}`)
+    assert.deepEqual(left[ion] ? [...left[ion]] : null, turnsAboutB(operator) ? [2] : null, `ion, operator ${o}`)
+  })
 })

@@ -13,15 +13,15 @@ import { optionShows } from '../src/shownOptions.ts'
 import { compositeOf, hasGhosts, hasSolids, isBackShell, isOpaque, styleOf, styles } from '../src/viewer/styles.ts'
 
 // The presets: that each is a whole set of options the panel can show, that the page opens on one, that choosing one
-// sets its look and leaves the assembly, the atoms shown and Spin as they were, that each is found from its own
-// options, whatever its hidden controls hold, and none once a control of the look moves, by the controls the panel
-// shows for the entry, that the Preset list offers custom only while it reads it, that every effect a preset turns on
-// acts in its look, and that between them they show every style and every way the renderer lays the atoms over one
-// another
+// sets its look and leaves the assembly, the lattice, the atoms shown and Spin as they were, that each is found from
+// its own options, whatever its hidden controls hold, and none once a control of the look moves, by the controls the
+// panel shows for the entry, that the Preset list offers custom only while it reads it, that every effect a preset
+// turns on acts in its look, and that between them they show every style and every way the renderer lays the atoms over
+// one another
 
-// The options a preset leaves as they are: Assembly, which chooses the copies drawn, those that choose which atoms are
-// shown, and Spin, which moves the view
-const keptOptions: string[] = ['assembly', 'hydrogens', 'waters', 'models', 'conformations', 'spin']
+// The options a preset leaves as they are: Assembly, Lattice and its cells, which choose the copies drawn, those that
+// choose which atoms are shown, and Spin, which moves the view
+const keptOptions: string[] = ['assembly', 'lattice', 'cellsA', 'cellsB', 'cellsC', 'hydrogens', 'waters', 'models', 'conformations', 'spin']
 
 void test('each preset is a whole set of options the panel can show, under a name of its own', () => {
   const names = presets.map((preset) => preset.name)
@@ -59,14 +59,19 @@ void test('the page opens on the first preset, the space-filling model, whose op
     hydrogens: false,
     ligands: false,
     assemblies: false,
+    lattice: false,
   }
   assert.equal(presetOf(defaultOptions, nothing), presets[0])
 })
 
-void test('choosing a preset sets every option of its look, and leaves the assembly, the atoms shown and Spin as they were', () => {
+void test('choosing a preset sets every option of its look, and leaves the assembly, the lattice, the atoms shown and Spin as they were', () => {
   const before: ViewOptions = {
     ...defaultOptions,
     assembly: '1',
+    lattice: true,
+    cellsA: 3,
+    cellsB: 2,
+    cellsC: 3,
     hydrogens: false,
     waters: true,
     models: 'all',
@@ -118,10 +123,14 @@ void test('each preset is found from its own options, whatever it keeps, and non
     const { name, options } = preset
     // So no two presets share a look, as the second would never be found
     assert.equal(presetOf(options, wholeEntry), preset, name)
-    // The assembly, the atoms shown, and Spin, changed
+    // The assembly, the lattice, the atoms shown, and Spin, changed
     const keptChanged: ViewOptions = {
       ...options,
       assembly: '2',
+      lattice: !options.lattice,
+      cellsA: 2,
+      cellsB: 3,
+      cellsC: 2,
       hydrogens: !options.hydrogens,
       waters: !options.waters,
       models: 'play',

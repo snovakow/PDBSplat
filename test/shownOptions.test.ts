@@ -10,7 +10,10 @@ import {
   type EntryHolds,
   type ViewOptions,
 } from '../src/options.ts'
+import { plainPlacements } from '../src/pdb/placements.ts'
+import { noCrystal, StructureBuilder } from '../src/pdb/structure.ts'
 import { optionShows } from '../src/shownOptions.ts'
+import { entryHolds } from '../src/store.ts'
 import {
   compositeOf,
   hasGhosts,
@@ -25,6 +28,28 @@ import {
 // that a hidden control's value changes nothing that's drawn, and no control shows that would draw the same picture
 // wherever it's set
 
+// An atom, as the parser hands one to a structure
+const atom = {
+  x: 0,
+  y: 0,
+  z: 0,
+  element: 'C',
+  atomName: 'CA',
+  altLoc: '',
+  occupancy: 1,
+  bFactor: 20,
+  model: 1,
+  chain: 'A',
+  labelChain: 'A',
+  residueName: 'GLY',
+  residueNumber: 1,
+  insertion: '',
+  hydrogen: false,
+  water: false,
+  firstConformation: true,
+  polymer: true,
+}
+
 const styleIds: Style[] = ['soft', 'spheres', 'surface', 'field']
 const focuses: Pick<ViewOptions, 'focus' | 'fade'>[] = [
   { focus: 'all', fade: 0.15 },
@@ -34,9 +59,12 @@ const focuses: Pick<ViewOptions, 'focus' | 'fade'>[] = [
 const alternates: Conformations[] = ['first', 'all']
 // The asymmetric unit, and an assembly
 const assemblies = ['', '1']
+// Lattice off, and on over a block of one cell, and the counts of its cells
+const lattices = [false, true]
+const cellCounts: (keyof ViewOptions)[] = ['cellsA', 'cellsB', 'cellsC']
 
-// An entry that holds nothing a control acts on: one model, no alternates, no waters, no hydrogens, no ligands and no
-// assembly that draws a picture of its own
+// An entry that holds nothing a control acts on: one model, no alternates, no waters, no hydrogens, no ligands, no
+// assembly that draws a picture of its own and no crystal whose lattice does
 const bareEntry: EntryHolds = {
   models: false,
   alternates: false,
@@ -44,7 +72,11 @@ const bareEntry: EntryHolds = {
   hydrogens: false,
   ligands: false,
   assemblies: false,
+  lattice: false,
 }
+
+// An entry whose crystal's lattice draws a picture of its own, and that defines no assembly that does, as 1BNA
+const crystalEntry: EntryHolds = { ...bareEntry, lattice: true }
 
 // An entry holding everything, its ligands in a chain its assembly leaves out, so that it holds them only while the
 // asymmetric unit is drawn: what an entry holds of its ligands follows the placements drawn
@@ -61,7 +93,9 @@ function* combinations(): Generator<ViewOptions> {
               for (const bloom of [0, 1]) {
                 for (const ellipsoids of [false, true]) {
                   for (const assembly of assemblies) {
-                    yield { ...defaultOptions, style, opacity, ...focus, conformations, highlight, ao, bloom, ellipsoids, assembly }
+                    for (const lattice of lattices) {
+                      yield { ...defaultOptions, style, opacity, ...focus, conformations, highlight, ao, bloom, ellipsoids, assembly, lattice }
+                    }
                   }
                 }
               }
@@ -73,11 +107,20 @@ function* combinations(): Generator<ViewOptions> {
   }
 }
 
+// The placements drawn: an assembly's where the entry offers one and it's chosen, and otherwise the crystal's lattice
+// over its block where the entry gives one and Lattice is on, or the entry alone
+function placedBy(options: ViewOptions, entry: EntryHolds) {
+  const assembly = entry.assemblies ? options.assembly : ''
+  if (assembly !== '') return `assembly ${assembly}`
+  const { lattice, cellsA, cellsB, cellsC } = options
+  return entry.lattice && lattice ? `lattice ${cellsA} ${cellsB} ${cellsC}` : 'entry'
+}
+
 // What the scene draws by, of the rules the options and the entry decide: the composite, the layers, the back shell,
-// whether ambient occlusion acts, and the placements, an assembly's only where the entry offers one
+// whether ambient occlusion acts, and the placements
 function drawnBy(options: ViewOptions, entry: EntryHolds) {
   return {
-    placements: entry.assemblies ? options.assembly : '',
+    placements: placedBy(options, entry),
     composite: compositeOf(options),
     weighted: isWeighted(options),
     solids: hasSolids(options),
@@ -101,7 +144,7 @@ void test('each control shows for its styles, and only while the other options l
   ]
   let rows = 0
   for (const options of combinations()) {
-    for (const entry of [wholeEntry, bareEntry, ligandsApart(options)]) {
+    for (const entry of [wholeEntry, bareEntry, crystalEntry, ligandsApart(options)]) {
       rows++
       const label = `${JSON.stringify(options)} in ${JSON.stringify(entry)}`
       const shows = (option: keyof ViewOptions) => optionShows(option, options, entry)
@@ -142,9 +185,13 @@ void test('each control shows for its styles, and only while the other options l
       assert.equal(shows('conformations'), entry.alternates, label)
       // And the assembly drawn, only for an entry with an assembly that draws a picture of its own
       assert.equal(shows('assembly'), entry.assemblies, label)
+      // And Lattice, for an entry whose crystal's lattice draws one, while the entry is drawn as its file holds it,
+      // with its cells while it's on
+      assert.equal(shows('lattice'), entry.lattice && (!entry.assemblies || options.assembly === ''), label)
+      for (const cells of cellCounts) assert.equal(shows(cells), shows('lattice') && options.lattice, label)
     }
   }
-  assert.equal(rows, 4 * 2 * 3 * 2 * 2 * 2 * 2 * 2 * 2 * 3)
+  assert.equal(rows, 4 * 2 * 3 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 4)
 })
 
 void test('each of the four that choose the atoms shown, and the assembly, follows what the entry holds, by itself', () => {
@@ -161,6 +208,31 @@ void test('each of the four that choose the atoms shown, and the assembly, follo
   // So does the assembly drawn, which the other four leave hidden
   assert.equal(optionShows('assembly', defaultOptions, holding({ assemblies: true })), true)
   assert.equal(optionShows('assembly', defaultOptions, holding({ models: true, alternates: true, waters: true, hydrogens: true })), false)
+  // And Lattice, which the others leave hidden, and which shows as the asymmetric unit is drawn whether or not the
+  // entry defines an assembly
+  const others = holding({ models: true, alternates: true, waters: true, hydrogens: true, ligands: true, assemblies: true })
+  assert.equal(optionShows('lattice', defaultOptions, holding({ lattice: true })), true)
+  assert.equal(optionShows('lattice', defaultOptions, others), false)
+  assert.equal(optionShows('lattice', defaultOptions, { ...others, lattice: true }), true)
+  assert.equal(optionShows('lattice', { ...defaultOptions, assembly: '1' }, { ...others, lattice: true }), false)
+})
+
+void test('Lattice hides for a crystal whose space group has one operator, as its single cell is the entry alone', () => {
+  // An entry of one atom in a crystal its file gives, solved by diffraction, as it holds things under its own placements
+  const holdsIn = (spaceGroup: string) => {
+    const builder = new StructureBuilder()
+    builder.add(atom)
+    builder.setCrystal({ ...noCrystal, lengths: [30, 40, 50], angles: [90, 100, 90], spaceGroup, methods: ['X-RAY DIFFRACTION'] })
+    const structure = builder.finish()
+    return entryHolds({ structure, placements: plainPlacements(structure) })
+  }
+  const on: ViewOptions = { ...defaultOptions, lattice: true }
+  for (const group of ['P 1', 'P 21', '']) {
+    assert.equal(optionShows('lattice', defaultOptions, holdsIn(group)), false, group)
+    assert.equal(optionShows('cellsA', on, holdsIn(group)), false, group)
+  }
+  assert.equal(optionShows('lattice', defaultOptions, holdsIn('P 1 21 1')), true)
+  assert.equal(optionShows('cellsA', on, holdsIn('P 1 21 1')), true)
 })
 
 void test('every control shows for some options', () => {
@@ -194,10 +266,15 @@ void test('a hidden control changes nothing that is drawn, nor which controls sh
     { hydrogens: false },
     { assembly: '1' },
     { assembly: '' },
+    { lattice: true },
+    { lattice: false },
+    { cellsA: 3 },
+    { cellsB: 2 },
+    { cellsC: 3 },
   ]
   const hiddenMoves = new Set<Partial<ViewOptions>>()
   // Each entry by what it holds under the options, as an entry's ligands follow the assembly drawn
-  const entries = [() => wholeEntry, () => bareEntry, ligandsApart]
+  const entries = [() => wholeEntry, () => bareEntry, () => crystalEntry, ligandsApart]
   for (const options of combinations()) {
     for (const holdsUnder of entries) {
       const entry = holdsUnder(options)

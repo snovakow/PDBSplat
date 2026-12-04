@@ -35,8 +35,8 @@ export type Folder = 'Look' | 'Colour' | 'Atoms' | 'Scene'
 export type ShownFor = 'every' | { kind: StyleKind } | { styles: readonly Style[] }
 
 // What an entry holds that a control acts on: more than one model, residues recorded in more than one conformation,
-// waters, hydrogens, ligands, its residues outside polymer chains other than waters, and assemblies its file defines
-// that each draw a picture of their own
+// waters, hydrogens, ligands, its residues outside polymer chains other than waters, assemblies its file defines
+// that each draw a picture of their own, and a crystal whose lattice draws one
 export interface EntryHolds {
   models: boolean
   alternates: boolean
@@ -44,6 +44,7 @@ export interface EntryHolds {
   hydrogens: boolean
   ligands: boolean
   assemblies: boolean
+  lattice: boolean
 }
 
 // An entry that holds all of them, for which no control hides by the entry
@@ -54,12 +55,14 @@ export const wholeEntry: EntryHolds = {
   hydrogens: true,
   ligands: true,
   assemblies: true,
+  lattice: true,
 }
 
 // What hides a control. Another control, by its key in the table: this one shows only while that control shows and its
 // value is the one given, isn't it, or is above or below it. Or what's drawn: this one shows only while everything
-// drawn hides what's behind it, or only while Focus leaves atoms of the entry out of focus. Or the entry: this one
-// shows only while the entry holds what it acts on
+// drawn hides what's behind it, only while Focus leaves atoms of the entry out of focus, or only while the entry is
+// drawn as its file holds it, Assembly hidden or on the asymmetric unit. Or the entry: this one shows only while the
+// entry holds what it acts on. Or several of these: this one shows only while each of them holds
 export type Dependence =
   | { option: string; is: boolean }
   | { option: string; isNot: string }
@@ -67,7 +70,9 @@ export type Dependence =
   | { option: string; below: number }
   | { opaque: true }
   | { outOfFocus: true }
+  | { asymmetricUnit: true }
   | { entryHolds: keyof EntryHolds }
+  | { every: readonly Dependence[] }
 
 interface Control<T> {
   folder: Folder
@@ -126,6 +131,17 @@ const bloomThresholdDefault = 0.9
 // atoms' width, so that the clefts between a structure's domains darken as well as the contacts between neighbouring
 // atoms, while open faces stay bright
 const aoRadiusDefault = 6
+
+// A count of a lattice's cells along one edge of the cell, from one to three, shown while Lattice is on
+const cells: Omit<Slider, 'kind' | 'label'> = {
+  folder: 'Atoms',
+  default: 1,
+  min: 1,
+  max: 3,
+  step: 1,
+  shownFor: every,
+  shownWhile: { option: 'lattice', is: true },
+}
 
 // The defaults are the page's opening look, set together and chosen by eye on the antibody, the entry the page opens
 // on, to show a structure at its most striking: a space-filling model of solid, glossy spheres in their chains'
@@ -241,6 +257,21 @@ export const viewOptions = {
     shownFor: every,
     shownWhile: { entryHolds: 'assemblies' },
   }),
+  // The crystal the entry was solved in, built from its space group's operators over a block of unit cells, counted
+  // along the cell's edges a, b and c: off where it starts, the entry alone. It shows only for an entry solved as a
+  // crystal whose space group has more than one operator, as one cell of a lattice of one operator is the entry alone,
+  // and only while the entry is drawn as its file holds it, as an assembly is a picture of its own; the counts show
+  // only while it's on
+  lattice: toggle({
+    folder: 'Atoms',
+    label: 'Lattice',
+    default: false,
+    shownFor: every,
+    shownWhile: { every: [{ entryHolds: 'lattice' }, { asymmetricUnit: true }] },
+  }),
+  cellsA: slider({ ...cells, label: 'Cells along a' }),
+  cellsB: slider({ ...cells, label: 'Cells along b' }),
+  cellsC: slider({ ...cells, label: 'Cells along c' }),
   // The four that choose which atoms are shown, in every style: the hydrogens, the waters, an NMR entry's models, and
   // the alternate conformations some residues have. Each shows only for an entry that holds what it chooses among,
   // as it would otherwise show the same atoms however it was set
@@ -397,6 +428,10 @@ export const defaultOptions: ViewOptions = {
   colorBy: viewOptions.colorBy.default,
   burial: viewOptions.burial.default,
   assembly: viewOptions.assembly.default,
+  lattice: viewOptions.lattice.default,
+  cellsA: viewOptions.cellsA.default,
+  cellsB: viewOptions.cellsB.default,
+  cellsC: viewOptions.cellsC.default,
   hydrogens: viewOptions.hydrogens.default,
   waters: viewOptions.waters.default,
   models: viewOptions.models.default,

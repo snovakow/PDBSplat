@@ -23,6 +23,8 @@ function shownForStyle(shownFor: ShownFor, style: Style) {
 function holds(dependence: Dependence, options: ViewOptions, entry: EntryHolds): boolean {
   if ('opaque' in dependence) return isOpaque(options, entry)
   if ('outOfFocus' in dependence) return optionShows('focus', options, entry) && leavesOutOfFocus(options, entry)
+  if ('asymmetricUnit' in dependence) return !optionShows('assembly', options, entry) || options.assembly === ''
+  if ('every' in dependence) return dependence.every.every((each) => holds(each, options, entry))
   if ('entryHolds' in dependence) return entry[dependence.entryHolds]
   const { option } = dependence
   if (!isOption(option)) throw new Error(`No option is named ${option}`)
