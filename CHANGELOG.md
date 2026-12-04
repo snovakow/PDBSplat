@@ -2,6 +2,10 @@
 
 Version Release Notes
 
+## 0.10.0 - 2026-12-04
+
+- Copies, laying an entry that holds a DNA or RNA double helix end to end, up to fifty copies running on as one long double helix
+
 ## 0.9.0 - 2026-12-03
 
 - Lattice, drawing a block of the crystal an entry was solved in, up to three unit cells along each edge
