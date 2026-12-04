@@ -379,7 +379,7 @@ void test('a structure appended from batches is the one built whole, at batches 
   }
 })
 
-void test("the last batch carries the tensors, and the secondary structure where the file's end changed an earlier batch's", () => {
+void test("the last batch carries the tensors, the crystal, and the secondary structure where the file's end changed an earlier batch's", () => {
   const source = new StructureBuilder()
   const target = new StructureBuilder()
   source.add(base)
@@ -391,6 +391,8 @@ void test("the last batch carries the tensors, and the secondary structure where
   source.setSecondaryStructure(1, 'helix')
   source.setSecondaryStructure(2, 'turn')
   source.addTensor(2, [1, 0, 0, 2, 0, 3])
+  const crystal = { lengths: [24.87, 40.39, 66.2], angles: [90, 90, 90], spaceGroup: 'P 21 21 21', fractional: null, methods: ['X-RAY DIFFRACTION'] }
+  source.setCrystal(crystal)
   const last = source.takeBatch('', true)
   assert.ok(last.end?.structure)
   assert.deepEqual([...last.end.structure], [2, 1, 3])
@@ -398,6 +400,7 @@ void test("the last batch carries the tensors, and the secondary structure where
   const structure = target.snapshot()
   assert.deepEqual([...structure.residues.structure], [2, 1, 3])
   assert.deepEqual([...(structure.tensors?.atoms ?? [])], [2])
+  assert.deepEqual(structure.crystal, crystal)
   assert.equal(structure.whole, true)
   // Without a change to a residue handed on, the last batch's residues carry their own
   const plain = new StructureBuilder()

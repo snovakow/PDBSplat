@@ -532,6 +532,46 @@ void test('reads the assemblies, their generators and their operators, in loops 
   assert.deepEqual(parsed(atoms).assemblies, { list: [], generators: [], operators: [] })
 })
 
+void test("reads the crystal: its cell, its space group, its file's own fractional transform and its methods", () => {
+  const atoms = atomTable([{}])
+  const matrix = ['0.014789', '0.002568', '0.002603', '0.000000', '0.014897', '0.002200', '0.000000', '0.000000', '0.014639']
+  const vector = ['0.00000', '0.10000', '0.00000']
+  const transform = [
+    ...['[1][1]', '[1][2]', '[1][3]', '[2][1]', '[2][2]', '[2][3]', '[3][1]', '[3][2]', '[3][3]'].map((at, k) => `_atom_sites.fract_transf_matrix${at} ${matrix[k]}\n`),
+    ...['[1]', '[2]', '[3]'].map((at, k) => `_atom_sites.fract_transf_vector${at} ${vector[k]}\n`),
+  ].join('')
+  // As the PDB writes them, a tag and value per column, the cell's with columns the reader passes by
+  const single = parsed(
+    `_cell.entry_id 10CH\n_cell.length_a 67.618\n_cell.length_b 68.133\n_cell.length_c 69.809\n_cell.angle_alpha 96.730\n` +
+      `_cell.angle_beta 98.460\n_cell.angle_gamma 99.850\n_cell.Z_PDB 1\n_cell.length_a_esd ?\n` +
+      `_symmetry.entry_id 10CH\n_symmetry.space_group_name_H-M 'P 1'\n_symmetry.Int_Tables_number 1\n` +
+      `_exptl.entry_id 10CH\n_exptl.method 'X-RAY DIFFRACTION'\n` +
+      transform +
+      atoms,
+  )
+  assert.deepEqual(single.crystal, {
+    lengths: [67.618, 68.133, 69.809],
+    angles: [96.73, 98.46, 99.85],
+    spaceGroup: 'P 1',
+    fractional: [...matrix, ...vector].map(Number),
+    methods: ['X-RAY DIFFRACTION'],
+  })
+  // An entry solved by two methods lists them in a loop, and a transform missing a number isn't kept
+  const looped = parsed(
+    atoms +
+      loop('_exptl', ['entry_id', 'method'], ["1ABC 'X-RAY DIFFRACTION'", "1ABC 'NEUTRON DIFFRACTION'"]) +
+      transform.replace('fract_transf_vector[3] 0.00000', 'fract_transf_vector[3] ?'),
+  )
+  assert.deepEqual(looped.crystal.methods, ['X-RAY DIFFRACTION', 'NEUTRON DIFFRACTION'])
+  assert.equal(looped.crystal.fractional, null)
+  // A file without them has none
+  const none = parsed(atoms).crystal
+  assert.equal(none.spaceGroup, '')
+  assert.equal(none.fractional, null)
+  assert.deepEqual(none.methods, [])
+  assert.ok([...none.lengths, ...none.angles].every(Number.isNaN))
+})
+
 void test("collapses the title's whitespace", () => {
   const { title } = parsed(`_struct.title '  CRAMBIN   AT\t0.54 A  '\n${atomTable([{}])}`)
   assert.equal(title, 'CRAMBIN AT 0.54 A')

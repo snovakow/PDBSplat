@@ -1,12 +1,14 @@
 // A small mmCIF reader for what the app needs: the _atom_site table, its anisotropic displacements, the secondary
-// structure's ranges, the assemblies and _struct.title, written into a structure's tables. It reads the file's bytes as
-// they arrive, a chunk at a time, so that an entry is read as it downloads and its text is never held whole
+// structure's ranges, the assemblies, the crystal and _struct.title, written into a structure's tables. It reads the
+// file's bytes as they arrive, a chunk at a time, so that an entry is read as it downloads and its text is never held
+// whole
 
 import { CifTokenizer, decodeText, isPlainWhole, isUnknown, readNumber, type TokenSink } from './cifBytes.ts'
 import {
   StructureBuilder,
   type Assemblies,
   type AtomRecord,
+  type Crystal,
   type SecondaryStructure,
   type Structure,
   type StructureBatch,
@@ -162,8 +164,13 @@ const assemblyCategory = '_pdbx_struct_assembly.'
 const generatorCategory = '_pdbx_struct_assembly_gen.'
 const operatorCategory = '_pdbx_struct_oper_list.'
 const assemblyCategories = [assemblyCategory, generatorCategory, operatorCategory]
+const cellCategory = '_cell.'
+const symmetryCategory = '_symmetry.'
+const sitesCategory = '_atom_sites.'
+const methodCategory = '_exptl.'
+const crystalCategories = [cellCategory, symmetryCategory, sitesCategory, methodCategory]
 // The tables that may be written as a tag and value per column when they have one row
-const singleCategories = [...rangeCategories, anisotropCategory, ...assemblyCategories]
+const singleCategories = [...rangeCategories, anisotropCategory, ...assemblyCategories, ...crystalCategories]
 
 // A secondary structure's run of residues in one chain, by the chain's label and the residues' places in its sequence
 interface Range {
@@ -220,6 +227,8 @@ export class MmcifReader implements TokenSink {
   private readonly tensors = new Map<AtomId, Float32Array>()
   // The assemblies' rows as read, in the file's order
   private readonly assemblies: Assemblies = { list: [], generators: [], operators: [] }
+  // The crystal as read
+  private readonly crystal: Crystal = { lengths: [NaN, NaN, NaN], angles: [NaN, NaN, NaN], spaceGroup: '', fractional: null, methods: [] }
   // A table of one row may be written as a tag and value per column instead of a loop: each such table's tags and
   // values, in the file's order
   private readonly single = new Map<string, { columns: string[]; row: Row }>(
@@ -357,17 +366,19 @@ export class MmcifReader implements TokenSink {
     this.tokens.end()
     if (this.mode === loopTags) this.openLoop()
     if (this.mode === loopValues) this.closeLoop()
-    const { table, tensors, ranges, assemblies } = this
+    const { table, tensors, ranges, assemblies, crystal } = this
     if (!table) throw new Error('The file has no atom table')
     for (const [category, { columns, row }] of this.single) {
       if (columns.length === 0) continue
       if (category === anisotropCategory) anisotropReader(columns, tensors).read(row)
       else if (assemblyCategories.includes(category)) assemblyReader(columns, category, assemblies).read(row)
+      else if (crystalCategories.includes(category)) crystalReader(columns, category, crystal).read(row)
       else rangeReader(columns, category, ranges).read(row)
     }
     resolveStructures(table, byChain(ranges), 0)
     joinTensors(table, tensors)
     table.builder.setAssemblies(assemblies)
+    table.builder.setCrystal(crystal)
     this.completed = table
     return table
   }
@@ -379,10 +390,12 @@ export class MmcifReader implements TokenSink {
     this.atoms = columns[0]?.startsWith(atomCategory) ? atomReader(columns, this.capacity(), this.onAtom) : null
     const category = rangeCategories.find((prefix) => columns[0]?.startsWith(prefix))
     const assembled = assemblyCategories.find((prefix) => columns[0]?.startsWith(prefix))
+    const crystalline = crystalCategories.find((prefix) => columns[0]?.startsWith(prefix))
     this.reader =
       this.atoms ??
       (category ? rangeReader(columns, category, this.ranges) : null) ??
       (assembled ? assemblyReader(columns, assembled, this.assemblies) : null) ??
+      (crystalline ? crystalReader(columns, crystalline, this.crystal) : null) ??
       (columns[0]?.startsWith(anisotropCategory) ? anisotropReader(columns, this.tensors) : null)
     this.row = new Row()
     this.mode = loopValues
@@ -625,6 +638,49 @@ function assemblyReader(columns: string[], category: string, assemblies: Assembl
   const read = (row: Row) => {
     const matrix = numbers.map((at) => (row.isEmpty(at) ? NaN : row.number(at)))
     if (!row.isEmpty(id)) assemblies.operators.push({ id: row.text(id), matrix })
+  }
+  return { read }
+}
+
+// The fractional transform's columns: its matrix's nine numbers by rows, then its vector's three
+const fractionalColumns = [
+  ...['[1][1]', '[1][2]', '[1][3]', '[2][1]', '[2][2]', '[2][3]', '[3][1]', '[3][2]', '[3][3]'].map((at) => `fract_transf_matrix${at}`),
+  ...['[1]', '[2]', '[3]'].map((at) => `fract_transf_vector${at}`),
+]
+
+// Reads one of the crystal's tables into the crystal: _cell's lengths and angles, _symmetry's space group by its
+// Hermann–Mauguin symbol, _atom_sites' fractional transform, kept only where all twelve of its numbers are given, or
+// _exptl's methods, a row each
+function crystalReader(columns: string[], category: string, crystal: Crystal): TableReader {
+  const column = columnFinder(columns, category)
+  const numberOf = (row: Row, at: number) => (row.isEmpty(at) ? NaN : row.number(at))
+  if (category === cellCategory) {
+    const lengths = ['length_a', 'length_b', 'length_c'].map((name) => column(name))
+    const angles = ['angle_alpha', 'angle_beta', 'angle_gamma'].map((name) => column(name))
+    const read = (row: Row) => {
+      crystal.lengths = lengths.map((at) => numberOf(row, at))
+      crystal.angles = angles.map((at) => numberOf(row, at))
+    }
+    return { read }
+  }
+  if (category === symmetryCategory) {
+    const name = column('space_group_name_H-M')
+    const read = (row: Row) => {
+      crystal.spaceGroup = row.text(name).trim()
+    }
+    return { read }
+  }
+  if (category === sitesCategory) {
+    const numbers = fractionalColumns.map((name) => column(name))
+    const read = (row: Row) => {
+      const transform = numbers.map((at) => numberOf(row, at))
+      crystal.fractional = transform.every(Number.isFinite) ? transform : null
+    }
+    return { read }
+  }
+  const method = column('method')
+  const read = (row: Row) => {
+    if (!row.isEmpty(method)) crystal.methods.push(row.text(method).trim())
   }
   return { read }
 }

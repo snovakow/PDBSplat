@@ -128,6 +128,21 @@ export interface Assemblies {
 
 export const noAssemblies: Assemblies = { list: [], generators: [], operators: [] }
 
+// The crystal an entry's file says its atoms were solved in, as its tables give it: the cell's edges' lengths in
+// ångströms and the angles between them in degrees, NaN where the file gives none; its space group's symbol as the file
+// writes it, or empty; the file's own matrix and shift from a place in ångströms to its place in the cell's edges, a
+// rotation's nine numbers by rows and a shift's three, or null where the file gives none; and the methods the entry was
+// solved by, which say whether it was a crystal at all, as an entry solved otherwise may still write a cell of 1 Å
+export interface Crystal {
+  lengths: number[]
+  angles: number[]
+  spaceGroup: string
+  fractional: number[] | null
+  methods: string[]
+}
+
+export const noCrystal: Crystal = { lengths: [NaN, NaN, NaN], angles: [NaN, NaN, NaN], spaceGroup: '', fractional: null, methods: [] }
+
 export interface Structure {
   title: string
   // The models' numbers, in the file's order
@@ -147,8 +162,9 @@ export interface Structure {
   insertions: string[]
   altLocs: string[]
   tallies: Tallies
-  // The assemblies its file defines, which a structure holds once all of it has arrived
+  // The assemblies its file defines and the crystal it gives, which a structure holds once all of it has arrived
   assemblies: Assemblies
+  crystal: Crystal
   // The arrival it's a snapshot of, or null for a structure built whole
   arrival: Arrival | null
   // Whether all of it has arrived, as a structure built whole has
@@ -159,8 +175,8 @@ export interface Structure {
 // runs and chains added, each column a copy of its new rows, each residue's first atom without the count after the
 // last; the atoms among them of another chemical form; the names each table gained; and the title, the models and the
 // tallies so far. The last batch alone has an end: every residue's secondary structure where the end of the file
-// changed a residue an earlier batch gave, the tensors, which are joined to the atoms once the file is read, and the
-// assemblies
+// changed a residue an earlier batch gave, the tensors, which are joined to the atoms once the file is read, the
+// assemblies and the crystal
 export interface StructureBatch {
   title: string
   models: number[]
@@ -175,7 +191,7 @@ export interface StructureBatch {
   insertions: string[]
   altLocs: string[]
   tallies: Tallies
-  end: { structure: Uint8Array | null; tensors: Tensors | null; assemblies: Assemblies } | null
+  end: { structure: Uint8Array | null; tensors: Tensors | null; assemblies: Assemblies; crystal: Crystal } | null
 }
 
 // One atom as the builder takes it, with what its residue, run and chain are known by
@@ -301,6 +317,7 @@ export class StructureBuilder {
 
   private tensors: Tensors | null = null
   private assemblies: Assemblies = noAssemblies
+  private crystal: Crystal = noCrystal
   private readonly tensorAtoms: number[] = []
   private readonly tensorValues: number[] = []
   private readonly formAtoms: number[] = []
@@ -518,6 +535,7 @@ export class StructureBuilder {
             structure: this.retold ? this.residueStructure.slice(0, residues) : null,
             tensors: this.tensorsHeld(),
             assemblies: this.assemblies,
+            crystal: this.crystal,
           }
         : null,
     }
@@ -589,6 +607,7 @@ export class StructureBuilder {
       if (batch.end.structure) this.residueStructure = batch.end.structure
       this.tensors = batch.end.tensors
       this.assemblies = batch.end.assemblies
+      this.crystal = batch.end.crystal
       this.whole = true
     }
   }
@@ -719,12 +738,18 @@ export class StructureBuilder {
       altLocs: [...this.altLocs.table],
       tallies: copyTallies(this.tallies),
       assemblies: this.assemblies,
+      crystal: this.crystal,
     }
   }
 
   // Gives the structure the assemblies its file defines, once the file has been read
   setAssemblies(assemblies: Assemblies) {
     this.assemblies = assemblies
+  }
+
+  // Gives the structure the crystal its file gives, once the file has been read
+  setCrystal(crystal: Crystal) {
+    this.crystal = crystal
   }
 
   // The tensors given atom by atom, or appended with the last batch
