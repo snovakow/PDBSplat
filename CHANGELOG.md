@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.11.0 - 2026-12-04
+
+- Whole cell among the examples, the bacterium Mycoplasma genitalium modelled molecule by molecule, from its genome and ribosomes to its membrane, 172 million atoms
+- Detail on auto keeping part of the frame budget for the nearest chains, which grow their residues and atoms as the view closes in on a whole cell or a giant
+
 ## 0.10.0 - 2026-12-04
 
 - Copies, laying an entry that holds a DNA or RNA double helix end to end, up to fifty copies running on as one long double helix
