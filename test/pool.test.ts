@@ -103,6 +103,18 @@ void test('a full pool reclaims the pieces seen longest ago, but none seen in th
   assert.deepEqual([pool.slotOf(1), pool.slotOf(3), pool.slotOf(4)], [-1, -1, -1])
 })
 
+void test('a piece is kept in a frame only where it holds slots', () => {
+  const pool = createPool(10, 4)
+  pool.fill(1, 3, 1)
+  assert.equal(pool.keep(1, 5), true)
+  assert.equal(pool.seenIn(1), 5)
+  assert.equal(pool.keep(2, 5), false)
+  assert.equal(pool.seenIn(2), -Infinity)
+  pool.hide(1)
+  assert.equal(pool.keep(1, 6), false)
+  assert.equal(pool.seenIn(1), 5)
+})
+
 void test('a fill that cannot fit is refused whole and takes nothing from any other piece', () => {
   const pool = createPool(8, 4)
   pool.fill(1, 3, 1)
@@ -264,14 +276,15 @@ void test('random fills, hides, reclaims, evictions and packings keep each piece
       }
       packed++
     } else if (roll < 0.56) {
-      // Evicted down to a few slots, the pieces not seen this frame give theirs up, longest unseen first
-      const kept = Math.floor(random() * 30)
+      // The pieces not seen this frame give up at least a few slots, longest unseen first, the lowest numbered first
+      // between those seen in one frame
+      const count = Math.floor(random() * 30)
       const unseen = [...held.keys()].filter((holder) => (seen.get(holder) ?? 0) < frame).sort((a, b) => (seen.get(a) ?? 0) - (seen.get(b) ?? 0) || a - b)
-      let left = unseen.reduce((sum, holder) => sum + (held.get(holder)?.count ?? 0), 0)
-      pool.evict(frame, kept)
+      let given = 0
+      pool.evict(frame, count)
       for (const holder of unseen) {
-        if (left <= kept) break
-        left -= held.get(holder)?.count ?? 0
+        if (given >= count) break
+        given += held.get(holder)?.count ?? 0
         free(holder)
         evicted++
       }
@@ -397,6 +410,7 @@ void test("a slot holds its instance, what it grows from out of its parent, and 
     conformations: 'first',
     layered: true,
     placements: plainPlacements(structure),
+    sitesFound: 0,
   })
   const byChain = paintBy('chain')
   while (!content.paintedFrom(byChain)) content.paintOnward(byChain, () => undefined)

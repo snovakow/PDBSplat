@@ -1,5 +1,7 @@
 import { burialSteps } from './burial.ts'
-import { LoadError, loadEntry, type MergeRequest } from './entryLoad.ts'
+import { cells } from './cell.ts'
+import { loadCell } from './cellLoad.ts'
+import { LoadError, loadEntry, type EntryBatch, type LoadProgress, type MergeRequest } from './entryLoad.ts'
 import { buffersOf, type EntryReply, type EntryRequest } from './entryWorker.ts'
 import { mergeLevels } from './merge.ts'
 import type { AtomPlaces, Structure } from './structure.ts'
@@ -9,6 +11,8 @@ import type { AtomPlaces, Structure } from './structure.ts'
 // between stretches. It keeps the columns of the structure it read that place the atoms, which no batch took, as each
 // sent a copy of its rows
 let places: AtomPlaces | null = null
+// Whether its chains stand apart, each buried by its own atoms alone, as a whole cell's molecules are
+let apart = false
 // While it reads, the request to merge again that its next batch answers
 let requests: { pending: MergeRequest | null } | null = null
 // Once it holds an entry, the latest request to merge again not yet answered, and whether its answer is due. A request
@@ -24,6 +28,7 @@ self.onmessage = (event: MessageEvent<EntryRequest>) => {
   if (request.kind === 'load') void load(request.id, request.choice)
   else if (request.kind === 'hold') {
     places = request.places
+    apart = request.apart
     if (request.burial) void bury()
   } else {
     const asked: MergeRequest = { serial: request.serial, choice: request.choice, layers: request.layers }
@@ -55,13 +60,15 @@ async function load(id: string, choice: Extract<EntryRequest, { kind: 'load' }>[
   const asked: { pending: MergeRequest | null } = { pending: null }
   requests = asked
   try {
-    const result = await loadEntry(id, choice, {
-      fetch: (input, init) => fetch(input, init),
-      onProgress: (progress) => post({ kind: 'progress', progress }),
-      onBatch: (batch) => post({ kind: 'batch', batch }, buffersOf(batch)),
+    const options = {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init),
+      onProgress: (progress: LoadProgress) => post({ kind: 'progress', progress }),
+      onBatch: (batch: EntryBatch) => post({ kind: 'batch', batch }, buffersOf(batch)),
       requests: asked,
-    })
+    }
+    const result = cells.has(id) ? await loadCell(id, choice, options) : await loadEntry(id, choice, options)
     places = placesOf(result.structure)
+    apart = result.structure.assemblies.only !== undefined
   } catch (error) {
     const message = error instanceof LoadError ? error.message : `Couldn't load ${id}: ${String(error)}`
     post({ kind: 'failed', message })
@@ -84,7 +91,7 @@ function placesOf({ models, elements, atoms, residues, runs, chains }: Structure
 async function bury() {
   if (!places) return
   const start = performance.now()
-  const steps = burialSteps(places)
+  const steps = burialSteps(places, apart)
   for (let step = steps.next(); ; step = steps.next()) {
     if (step.done) {
       post({ kind: 'burial', burial: step.value, milliseconds: performance.now() - start }, buffersOf(step.value))

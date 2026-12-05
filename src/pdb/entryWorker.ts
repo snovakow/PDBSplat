@@ -6,12 +6,13 @@ import type { EntryBatch, LoadProgress } from './entryLoad.ts'
 import type { LoadChoice, MergedLevels } from './merge.ts'
 import type { AtomPlaces, ShownChoice } from './structure.ts'
 
-// What a worker is asked: to load an entry by its checked ID, merging its levels under a choice; to hold an entry's
-// columns, and work out its burial where it's asked to; or to merge the levels of the entry it holds under a choice, by
-// the layers the shown atoms are drawn in, or in one where those are null
+// What a worker is asked: to load an entry by its checked ID, or a cell by its own, merging its levels under a choice;
+// to hold an entry's columns, and work out its burial where it's asked to, each chain buried apart where its chains
+// stand apart; or to merge the levels of the entry it holds under a choice, by the layers the shown atoms are drawn
+// in, or in one where those are null
 export type EntryRequest =
   | { kind: 'load'; id: string; choice: LoadChoice }
-  | { kind: 'hold'; places: AtomPlaces; burial: boolean }
+  | { kind: 'hold'; places: AtomPlaces; burial: boolean; apart: boolean }
   | { kind: 'merge'; serial: number; choice: ShownChoice; layers: Uint8Array | null }
 
 // What it answers: the load's progress; each batch of what it has read, the last once the file is read, a request to
@@ -26,14 +27,18 @@ export type EntryReply =
   | { kind: 'failed'; message: string }
 
 // The buffers of every typed array a value holds, once each, which a message transfers rather than copies
-export function buffersOf(value: unknown, found = new Set<ArrayBuffer>()): ArrayBuffer[] {
-  if (ArrayBuffer.isView(value)) {
-    if (value.buffer instanceof ArrayBuffer) found.add(value.buffer)
-  } else if (Array.isArray(value)) {
-    for (const item of value) buffersOf(item, found)
-  } else if (typeof value === 'object' && value !== null) {
-    for (const item of Object.values(value)) buffersOf(item, found)
+export function buffersOf(value: unknown): ArrayBuffer[] {
+  const found = new Set<ArrayBuffer>()
+  const gather = (item: unknown) => {
+    if (ArrayBuffer.isView(item)) {
+      if (item.buffer instanceof ArrayBuffer) found.add(item.buffer)
+    } else if (Array.isArray(item)) {
+      for (const each of item) gather(each)
+    } else if (typeof item === 'object' && item !== null) {
+      for (const each of Object.values(item)) gather(each)
+    }
   }
+  gather(value)
   return [...found]
 }
 

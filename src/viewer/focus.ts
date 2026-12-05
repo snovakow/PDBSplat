@@ -1,5 +1,5 @@
-import { neighbourGrid } from '../pdb/neighbours.ts'
-import { operatorKey, operatorSize, pieceRuns, placePoint, relativeOperator, type Placements } from '../pdb/placements.ts'
+import { neighbourGrid, sphereGridSteps, type NeighbourGrid } from '../pdb/neighbours.ts'
+import { operatorKey, operatorSize, pieceRuns, placePoint, relativeOperator, writeResidueSphere, type Placements } from '../pdb/placements.ts'
 import {
   chainOf,
   firstConformationFlag,
@@ -15,6 +15,13 @@ import type { Focus } from '../options.ts'
 
 // A residue with an atom this close to a ligand's, in ångströms, belongs to its binding site
 const bindingDistance = 5
+
+// The share of a part's residues not yet kept that, once kept since, has the binding-site search leave them out of the
+// atoms it looks among, as a part's grid is made again without them: one in this many
+const keptAgain = 8
+
+// How many pieces a search among placed copies sizes up between the points it may stop at
+const piecesAStep = 1024
 
 // The backbone's atoms by name: a protein's main chain, and a nucleic acid's sugar-phosphate chain. mmCIF writes the
 // sugar's primes as ASCII apostrophes
@@ -216,7 +223,8 @@ const bindingSites = new WeakMap<Structure, Uint8Array | null>()
 // outside polymer chains other than waters, and every residue with an atom within the binding distance of one of
 // theirs, all in their first conformations; and every residue of a model without ligands. Null for an entry without
 // ligands, and for one still arriving, whose ligands may have neighbours yet to come, so that it keeps every atom
-// until it's all there. Placements other than the entry's own find it among the copies they place
+// until it's all there. Placements other than the entry's own find it among the copies they place, and while a search
+// among them that takes longer than a step goes on between frames, it's null too
 export function bindingSite(structure: Structure, placements: Placements | null = null) {
   if (!structure.whole) return null
   if (placements && !placements.plain) return placedBindingSite(structure, placements)
@@ -258,80 +266,193 @@ export function bindingSite(structure: Structure, placements: Placements | null 
 // Each assembly's binding site, kept beside its placements, with the entry they place
 const placedSites = new WeakMap<Placements, { structure: Structure; site: Uint8Array | null }>()
 
+// How long a step of a search for a binding site among placed copies runs before the page draws again, in
+// milliseconds: such a search over a whole cell's copies takes seconds, so it goes on a step at a time between frames
+const siteStep = 6
+
+// The search among placed copies under way between frames, the latest asked for, and what's told when one lands
+interface SiteSearch {
+  placements: Placements
+  structure: Structure
+  steps: Generator<void, Uint8Array | null>
+}
+let searching: SiteSearch | null = null
+let siteFound: (() => void) | null = null
+
+// Has the listener given told each time a binding site searched for between frames lands, so that what it keeps in
+// focus is painted again
+export function whenSiteFound(listener: () => void) {
+  siteFound = listener
+}
+
+// The binding site among the copies the placements place, or null, every atom kept, while it's still searched for. A
+// search that ends within a step lands at once, and a longer one goes on between frames until it lands
+function placedBindingSite(structure: Structure, placements: Placements) {
+  const found = placedSites.get(placements)
+  if (found && found.structure === structure) return found.site
+  if (searching?.placements === placements && searching.structure === structure) return null
+  const search: SiteSearch = { placements, structure, steps: placedSiteSteps(structure, placements) }
+  searching = search
+  if (stepSearch(search)) return placedSites.get(placements)?.site ?? null
+  stepLater(search)
+  return null
+}
+
+// Runs a search for a step, keeping its site where it lands, and gives whether it has
+function stepSearch(search: SiteSearch) {
+  const end = performance.now() + siteStep
+  for (;;) {
+    const step = search.steps.next()
+    if (step.done) {
+      placedSites.set(search.placements, { structure: search.structure, site: step.value })
+      if (searching === search) searching = null
+      return true
+    }
+    if (performance.now() >= end) return false
+  }
+}
+
+// Runs a search's next step once the page has had its turn, unless another search has taken its place since
+function stepLater(search: SiteSearch) {
+  setTimeout(() => {
+    if (searching !== search) return
+    if (stepSearch(search)) siteFound?.()
+    else stepLater(search)
+  }, 0)
+}
+
 // The binding site among the copies the placements place: a residue is kept where any copy of it has an atom within
 // the binding distance of any copy of a ligand, in the same model, so that a residue holding another copy's ligand is
 // kept as the assembly's own file would keep it. It stays one flag for each residue's row, which every copy of it is
 // drawn by: exact for every copy of an assembly whose copies are all alike, as a closed one's are, while an end copy of
 // an open one keeps what only the copies further in hold. Two copies then matter only by how one lies in the other's
 // frame, so each pair of parts placed alike is searched once: the ligands of the first taken into the frame of the
-// second, and looked for among the atoms the second holds there
-function placedBindingSite(structure: Structure, placements: Placements) {
-  const found = placedSites.get(placements)
-  if (found && found.structure === structure) return found.site
+// second, and looked for among the atoms the second holds there, a ligand at a time, as only a ligand whose sphere
+// comes within the distance of the second's need be. The ligands themselves are kept from the start, as each lies
+// within the distance of itself, so that a part holding only ligands, as a cell's lipids are, has nothing left to find
+// and is never searched. It yields between pieces, so that it can be run a step at a time
+function* placedSiteSteps(structure: Structure, placements: Placements): Generator<void, Uint8Array | null> {
   const { atoms, residues, runs, chains, models } = structure
   const { flags, positions } = atoms
   const { pieces } = placements
   const { starts, ligands, boxes, ligandBoxes } = runsOf(structure)
   const chainModels = chains.model.map((model) => models.indexOf(model))
-  // Each piece's sphere and its ligands', placed, and the runs the pieces hold
+  // Each piece's sphere and its ligands', placed, and the residues of the ligands the pieces hold, kept
   const middles = new Float64Array((pieces.count + 1) * 3)
+  const ownMiddles = new Float64Array((pieces.count + 1) * 3)
   const reaches = new Float64Array(pieces.count + 1)
   const ligandMiddles = new Float64Array((pieces.count + 1) * 3)
   const ligandReaches = new Float64Array(pieces.count + 1)
   const reaching: number[] = []
-  const held = new Uint8Array(runs.count)
-  let farthest = 0
-  let farthestLigands = 0
+  const kept = new Uint8Array(residues.count)
   for (let piece = 1; piece <= pieces.count; piece++) {
     const own = pieceRuns(structure, pieces, piece)
-    for (let k = 0; k < own.length; k++) held[own[k]] = 1
-    reaches[piece] = placedReach(boxes, own, placements, piece, middles)
+    reaches[piece] = placedReach(boxes, own, placements, piece, middles, ownMiddles)
     ligandReaches[piece] = placedReach(ligandBoxes, own, placements, piece, ligandMiddles)
     if (reaches[piece] >= 0) reaching.push(piece)
-    farthest = Math.max(farthest, reaches[piece])
-    farthestLigands = Math.max(farthestLigands, ligandReaches[piece])
-  }
-  const members: number[] = []
-  for (let run = 0; run < runs.count; run++) {
-    if (held[run] === 0) continue
-    for (let atom = runs.firstAtom[run]; atom < runs.firstAtom[run + 1]; atom++) {
-      if ((flags[atom] & firstConformationFlag) !== 0) members.push(atom)
+    for (let k = 0; k < own.length; k++) {
+      for (let ligand = starts[own[k]]; ligand < starts[own[k] + 1]; ligand++) kept[atoms.residue[ligands[ligand]]] = 1
     }
+    if (piece % piecesAStep === 0) yield
   }
-  // The atoms in their chains' own frame, and the pieces by their placed middles
-  const grid = neighbourGrid(positions, bindingDistance, members)
-  const near = neighbourGrid(middles, farthest + farthestLigands + bindingDistance, reaching)
-  // Each piece's part, which pieces holding the same runs share, and whether a piece holds a run
-  const parts = Array.from({ length: pieces.count + 1 }, (_, piece) => pieces.runs[piece]?.join(' ') ?? `chain ${pieces.chain[piece]}`)
-  const holds = (piece: number, run: number) => pieces.runs[piece]?.includes(run) ?? runs.chain[run] === pieces.chain[piece]
-  const kept = new Uint8Array(residues.count)
+  // The pieces by their placed spheres
+  const near = yield* sphereGridSteps(middles, reaches, reaching)
+  // Each piece's part, which pieces holding the same runs share, and for each part searched, its atoms in their
+  // first conformations in its chain's own frame, but those of residues kept already, made again once a share of
+  // those it holds have been kept since, as the copies around one part find the same residues; or null where every
+  // residue it holds is kept
+  const parts = new Uint32Array(pieces.count + 1)
+  const partOf = new Map<Uint32Array | number, number>()
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const key = pieces.runs[piece] ?? pieces.chain[piece]
+    let part = partOf.get(key)
+    if (part === undefined) {
+      part = partOf.size
+      partOf.set(key, part)
+    }
+    parts[piece] = part
+  }
+  const partAtoms = new Map<number, { grid: NeighbourGrid; open: number; since: number } | null>()
+  const atomsOf = (piece: number) => {
+    const known = partAtoms.get(parts[piece])
+    if (known === null || (known && known.since < known.open / keptAgain)) return known
+    const own = pieceRuns(structure, pieces, piece)
+    const members: number[] = []
+    let open = 0
+    for (let k = 0; k < own.length; k++) {
+      for (let residue = runs.firstResidue[own[k]]; residue < runs.firstResidue[own[k] + 1]; residue++) {
+        if (kept[residue] === 1) continue
+        open++
+        for (let atom = residues.firstAtom[residue]; atom < residues.firstAtom[residue + 1]; atom++) {
+          if ((flags[atom] & firstConformationFlag) !== 0) members.push(atom)
+        }
+      }
+    }
+    const made = members.length > 0 ? { grid: neighbourGrid(positions, bindingDistance, members), open, since: 0 } : null
+    partAtoms.set(parts[piece], made)
+    return made
+  }
   const withLigands = new Uint8Array(models.length)
   const searched = new Set<string>()
+  const meeting: number[] = []
   const relative = new Float64Array(operatorSize)
   const back = new Float64Array(3)
+  // The spheres of the ligands' residues alone, which a ligand's atoms are tested by first
+  const residueMiddles = new Float64Array(residues.count * 3)
+  const residueReaches = new Float64Array(residues.count)
+  for (let ligand = 0; ligand < ligands.length; ligand++) {
+    const residue = atoms.residue[ligands[ligand]]
+    if (ligand === 0 || atoms.residue[ligands[ligand - 1]] !== residue) writeResidueSphere(structure, residue, residueMiddles, residueReaches)
+  }
+  yield
   for (let piece = 1; piece <= pieces.count; piece++) {
     if (ligandReaches[piece] < 0) continue
+    yield
     const model = chainModels[pieces.chain[piece]]
     withLigands[model] = 1
     const own = pieceRuns(structure, pieces, piece)
     const at = piece * 3
-    near.forEachWithin(ligandMiddles[at], ligandMiddles[at + 1], ligandMiddles[at + 2], (other, distanceSquared) => {
-      const reach = reaches[other] + ligandReaches[piece] + bindingDistance
-      if (distanceSquared > reach * reach || chainModels[pieces.chain[other]] !== model) return
+    // The pieces it meets, searched one at a time, so that the search may stop between them
+    meeting.length = 0
+    near.forEachMeeting(ligandMiddles[at], ligandMiddles[at + 1], ligandMiddles[at + 2], ligandReaches[piece] + bindingDistance, (other) => {
+      meeting.push(other)
+    })
+    for (const other of meeting) {
+      if (chainModels[pieces.chain[other]] !== model) continue
+      const part = atomsOf(other)
+      if (!part) continue
       relativeOperator(placements, pieces.operator[piece], pieces.operator[other], relative)
       const pair = `${parts[piece]}|${parts[other]}|${operatorKey(relative)}`
-      if (searched.has(pair)) return
+      if (searched.has(pair)) continue
       searched.add(pair)
+      // A ligand's atoms come together in its residue, whose sphere is taken into the other's frame first
+      const from = other * 3
+      const within = reaches[other] + bindingDistance
+      const visit = (neighbour: number) => {
+        const residue = atoms.residue[neighbour]
+        if (kept[residue] === 1) return
+        kept[residue] = 1
+        part.since++
+      }
       for (let k = 0; k < own.length; k++) {
-        for (let ligand = starts[own[k]]; ligand < starts[own[k] + 1]; ligand++) {
-          placePoint(relative, 0, positions, ligands[ligand] * 3, back, 0)
-          grid.forEachWithin(back[0], back[1], back[2], (neighbour) => {
-            const residue = atoms.residue[neighbour]
-            if (kept[residue] === 0 && holds(other, residues.run[residue])) kept[residue] = 1
-          })
+        const end = starts[own[k] + 1]
+        for (let ligand = starts[own[k]]; ligand < end; ) {
+          const residue = atoms.residue[ligands[ligand]]
+          let last = ligand + 1
+          while (last < end && atoms.residue[ligands[last]] === residue) last++
+          placePoint(relative, 0, residueMiddles, residue * 3, back, 0)
+          const reach = within + residueReaches[residue]
+          if ((back[0] - ownMiddles[from]) ** 2 + (back[1] - ownMiddles[from + 1]) ** 2 + (back[2] - ownMiddles[from + 2]) ** 2 <= reach * reach) {
+            for (; ligand < last; ligand++) {
+              placePoint(relative, 0, positions, ligands[ligand] * 3, back, 0)
+              part.grid.forEachWithin(back[0], back[1], back[2], visit)
+            }
+          }
+          ligand = last
         }
       }
-    })
+      yield
+    }
   }
   let site: Uint8Array | null = null
   if (withLigands.some(Boolean)) {
@@ -340,18 +461,19 @@ function placedBindingSite(structure: Structure, placements: Placements) {
     }
     site = kept
   }
-  placedSites.set(placements, { structure, site })
   return site
 }
 
 // The sphere around the boxes of a piece's runs, placed by its operator: its middle written among the middles at the
-// piece's place, and how far it reaches, or -1 where the boxes are empty
+// piece's place, and among the own middles given, as it lies in the piece's own frame, and how far it reaches, or -1
+// where the boxes are empty
 function placedReach(
   boxes: Float64Array,
   runs: ArrayLike<number>,
   placements: Placements,
   piece: number,
   middles: Float64Array,
+  ownMiddles?: Float64Array,
 ) {
   const low = [Infinity, Infinity, Infinity]
   const high = [-Infinity, -Infinity, -Infinity]
@@ -363,6 +485,7 @@ function placedReach(
   }
   if (low[0] > high[0]) return -1
   const middle = [0, 1, 2].map((axis) => (low[axis] + high[axis]) / 2)
+  ownMiddles?.set(middle, piece * 3)
   placePoint(placements.operators, placements.pieces.operator[piece], middle, 0, middles, piece * 3)
   return Math.hypot(high[0] - middle[0], high[1] - middle[1], high[2] - middle[2])
 }

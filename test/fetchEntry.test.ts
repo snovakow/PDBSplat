@@ -128,6 +128,7 @@ function batchOf(atoms: number, last: boolean): EntryBatch {
     progress: { received: 0, total: null, atoms },
     answers: null,
     report: last ? report : null,
+    placements: null,
   }
 }
 

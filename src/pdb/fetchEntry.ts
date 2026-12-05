@@ -1,12 +1,15 @@
-// An entry by its PDB ID: the ID checked, the entry taken from those loaded lately where it's there, and otherwise
-// loaded by a worker of its own, which the next load ends, so that a superseded load's download dies with it. The
-// entry arrives in batches, each appended to what came before, and from the first it's the entry shown. The worker
-// that delivered the entry shown, or one handed it later, works out its burial and merges its levels again
+// An entry by its PDB ID, or a whole cell by its own where the Example list asks for one: the ID checked, the entry
+// taken from those loaded lately where it's there, and otherwise loaded by a worker of its own, which the next load
+// ends, so that a superseded load's download dies with it. The entry arrives in batches, each appended to what came
+// before, and from the first it's the entry shown. The worker that delivered the entry shown, or one handed it later,
+// works out its burial and merges its levels again
 import type { StructureBounds } from './bounds.ts'
 import type { Burial } from './burial.ts'
 import type { LoadProgress, LoadReport } from './entryLoad.ts'
+import { cells } from './cell.ts'
 import { buffersOf, EntryWorker, type EntryReply, type EntryWorkerHandle } from './entryWorker.ts'
 import { MergedGrowth, type LoadChoice, type MergedLevels } from './merge.ts'
+import { keepAssemblyPlacements } from './placements.ts'
 import { copyPlaces, StructureBuilder, type ShownChoice, type Structure } from './structure.ts'
 
 // Four characters, starting with a digit, such as 1CRN
@@ -166,7 +169,8 @@ function workerFor(current: NonNullable<typeof shown>, burial: boolean) {
   if (current.worker) return current.worker
   const worker = makeWorker((reply) => answer(current, reply))
   current.worker = worker
-  worker.ask({ kind: 'hold', places: copyPlaces(current.entry), burial })
+  const { entry } = current
+  worker.ask({ kind: 'hold', places: copyPlaces(entry), burial, apart: entry.assemblies.only !== undefined })
   return worker
 }
 
@@ -189,12 +193,14 @@ function answer(current: NonNullable<typeof shown>, reply: EntryReply) {
   }
 }
 
-// The entry by its ID, loaded or kept, told as it arrives to the handlers. A newer request ends this one's load, which
-// then rejects with an AbortError, unless it's for the same entry, which takes over the load under way, or keeps the
-// entry shown with its worker; any other failure is an Error with a message to show
-export function fetchEntry(input: string, choice: LoadChoice, handlers: LoadHandlers): Promise<Loaded> {
+// The entry by its ID, loaded or kept, told as it arrives to the handlers: a PDB ID, or a cell's, which only a request
+// from the Example list, as listed says it is, loads. A newer request ends this one's load, which then rejects with an
+// AbortError, unless it's for the same entry, which takes over the load under way, or keeps the entry shown with its
+// worker; any other failure is an Error with a message to show
+export function fetchEntry(input: string, choice: LoadChoice, handlers: LoadHandlers, listed = false): Promise<Loaded> {
   const id = input.trim().toUpperCase()
-  if (loading?.id === id) {
+  const known = idPattern.test(id) || (listed && cells.has(id))
+  if (loading?.id === id && known) {
     loading.current.handlers = handlers
     return loading.promise
   }
@@ -211,7 +217,7 @@ export function fetchEntry(input: string, choice: LoadChoice, handlers: LoadHand
     loading = null
   }
 
-  if (!idPattern.test(id)) {
+  if (!known) {
     return Promise.reject(new Error(`"${input}" isn't a PDB ID: those are four characters, starting with a digit`))
   }
   const kept = cache.get(id)
@@ -247,6 +253,9 @@ export function fetchEntry(input: string, choice: LoadChoice, handlers: LoadHand
       builder ??= new StructureBuilder(expected)
       builder.append(batch.structure, expected)
       const entry: Entry = { id, ...builder.snapshot() }
+      // The placements of an entry drawn only as its assembly come with it, worked out by the worker
+      const { only } = entry.assemblies
+      if (batch.placements && only !== undefined) keepAssemblyPlacements(entry, only, batch.placements)
       // The blobs expected of the whole, as those so far stand to the atoms so far
       const atoms = Math.max(entry.atoms.count, 1)
       const blobs = batch.merged.residues.from + batch.merged.residues.count
@@ -321,7 +330,9 @@ function logLoad(id: string, report: LoadReport) {
         ? 'grown to the gzip trailer once its atoms had started'
         : report.sizing === 'estimate'
           ? `sized from the compressed size (trailer: ${report.trailer})`
-          : 'grown as it was read'
+          : report.sizing === 'counted'
+            ? "sized from its tables' rows"
+            : 'grown as it was read'
   console.info(
     `PDBSplat: ${id} loaded in ${seconds(report.milliseconds)} s: ` +
       `${megabytes(report.compressed)} MB ${report.gzipped ? 'gzipped' : 'encoded'} downloaded in ` +

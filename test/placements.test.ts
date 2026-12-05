@@ -397,6 +397,7 @@ function contentOf(structure: Structure, placements: Placements | null, given = 
     conformations: given.conformations,
     layered: true,
     placements: placements ?? plainPlacements(structure),
+    sitesFound: 0,
   }
   while (!content.paintedFrom(paint)) content.paintOnward(paint, () => undefined)
   return content
@@ -454,11 +455,12 @@ void test("a copy's sphere is the one the copy written out has, though neither a
   }
   // The chain's own sphere placed by the turn is another, about another centre and of another radius, which would
   // size the copy at another depth
-  const own = applied(oblique, Array.from(placed.spheres.subarray(sphereSize, sphereSize + 3)))
+  const chain = contentOf(structureOf(atoms), null)
+  const own = applied(oblique, Array.from(chain.pieceSpheres.subarray(sphereSize, sphereSize + 3)))
   const at = 2 * sphereSize
   const [x, y, z] = written.pieceSpheres.subarray(at, at + 3)
   assert.ok(Math.hypot(own[0] - x, own[1] - y, own[2] - z) > 0.1)
-  assert.ok(Math.abs(placed.spheres[sphereSize + 3] - written.pieceSpheres[at + 3]) > 0.1)
+  assert.ok(Math.abs(chain.pieceSpheres[sphereSize + 3] - written.pieceSpheres[at + 3]) > 0.1)
 })
 
 void test("a copy's sphere widens as the copy written out widens its own when its blobs are merged again by layers", () => {
@@ -584,11 +586,11 @@ void test('a piece holding some of its chain’s runs draws a part of its own, i
   assert.ok(residues?.parents)
   assert.equal(content.parentAt(1, 2, residues.spans.start[residues.spans.first[2]]), blob)
   assert.equal(content.parentAt(1, 1, residues.spans.start[residues.spans.first[1]]), residues.parents[residues.spans.start[residues.spans.first[1]]])
-  // The placed piece's sphere is its part's, placed by the half turn, which keeps a box's axes
+  // The placed piece's sphere is the polymer's alone, placed by the half turn, which keeps a box's axes
   const at = 2 * sphereSize
-  const partSphere = Array.from(content.spheres.subarray(at, at + 3))
-  assertClose(content.pieceSpheres.subarray(at, at + 3), applied(shiftedTurn, partSphere), 1e-9)
-  assert.equal(content.pieceSpheres[at + 3], content.spheres[at + 3])
+  const aloneSphere = Array.from(alone.pieceSpheres.subarray(sphereSize, sphereSize + 3))
+  assertClose(content.pieceSpheres.subarray(at, at + 3), applied(shiftedTurn, aloneSphere), 1e-4)
+  assert.ok(Math.abs(content.pieceSpheres[at + 3] - alone.pieceSpheres[sphereSize + 3]) < 1e-3)
 })
 
 // A chain of one residue off a three-fold axis along z, and a zinc in a label chain of its own at a distance from the
@@ -643,6 +645,21 @@ void test('an atom on a three-fold axis is drawn once, by the copy under the ear
   assert.equal(places.count, 3 * 5 - 2)
   const zincs = Array.from({ length: places.count }, (_, k) => k).filter((k) => places.shownIndex?.[k] === zinc)
   assert.deepEqual(zincs.map((k) => places.pieces?.[k]), [1])
+  // Nor in the bounds, which are those of the copies written out with the zinc once
+  const later = [1, 2].flatMap((k) =>
+    axisAtoms(0)
+      .slice(0, 4)
+      .map((atom) => {
+        const [x, y, z] = applied(third(k), [atom.x ?? 0, atom.y ?? 0, atom.z ?? 0])
+        return { ...atom, chain: `C${k}`, labelChain: `C${k}`, x, y, z }
+      }),
+  )
+  const written = structureOf([...axisAtoms(0), ...later])
+  const bounds = placedBounds(structure, defaultAtoms(structure), placements)
+  const writtenBounds = measureBounds(written, defaultAtoms(written))
+  assertClose(bounds.center, writtenBounds.center, 1e-5)
+  assert.ok(Math.abs(bounds.radius - writtenBounds.radius) < 1e-5)
+  assertClose(bounds.spread, writtenBounds.spread, 1e-4)
   // A ray down the axis finds the zinc of the first copy
   const camera = new OrthographicCamera()
   camera.updateMatrixWorld()

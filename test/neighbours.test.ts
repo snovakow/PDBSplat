@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { neighbourGrid } from '../src/pdb/neighbours.ts'
+import { neighbourGrid, sphereGrid } from '../src/pdb/neighbours.ts'
 
-// The neighbour grid against a brute-force search over random points
+// The neighbour grid against a brute-force search over random points, and the sphere grid against one over random
+// spheres of uneven sizes
 
 interface Point {
   x: number
@@ -103,5 +104,39 @@ void test('a grid of no points finds nothing', () => {
   const visited: number[] = []
   neighbourGrid([], 5).forEachWithin(0, 0, 0, (index) => visited.push(index))
   neighbourGrid([1, 2, 3], 5, []).forEachWithin(1, 2, 3, (index) => visited.push(index))
+  assert.deepEqual(visited, [])
+})
+
+void test('a sphere grid finds every listed sphere that meets a given one, once each, among a few far larger than the rest', (t) => {
+  const next = random(4)
+  // Spheres of 2 to 6 Å across 150 Å, and a few reaching 60 to 150 Å, as a cell's molecules are among its ribosomes
+  const count = 600
+  const middles = flat(points(count, 150, next))
+  const reaches = Float64Array.from({ length: count }, (_, index) => (index % 50 === 7 ? 60 + next() * 90 : 2 + next() * 4))
+  const members = Array.from({ length: count }, (_, index) => index).filter((index) => index % 9 !== 4)
+  const grid = sphereGrid(middles, reaches, members)
+  let hits = 0
+  for (const place of [...points(200, 170, next), { x: -500, y: 80, z: 80 }]) {
+    const reach = next() * 20
+    const expected = new Map<number, number>()
+    for (const index of members) {
+      const dx = middles[index * 3] - place.x
+      const dy = middles[index * 3 + 1] - place.y
+      const dz = middles[index * 3 + 2] - place.z
+      const distanceSquared = dx * dx + dy * dy + dz * dz
+      if (distanceSquared <= (reach + reaches[index]) ** 2) expected.set(index, distanceSquared)
+    }
+    const found = new Map<number, number>()
+    grid.forEachMeeting(place.x, place.y, place.z, reach, (index, distanceSquared) => {
+      assert.equal(found.has(index), false, `sphere ${index} visited twice`)
+      found.set(index, distanceSquared)
+    })
+    assert.deepEqual(found, expected)
+    hits += found.size
+  }
+  assert.ok(hits > 200)
+  t.diagnostic(`${hits} spheres met over 201 places`)
+  const visited: number[] = []
+  sphereGrid(middles, reaches, []).forEachMeeting(0, 0, 0, 10, (index) => visited.push(index))
   assert.deepEqual(visited, [])
 })

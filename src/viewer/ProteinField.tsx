@@ -202,6 +202,7 @@ function paintOf(
     conformations: 'first',
     layered: false,
     placements,
+    sitesFound: 0,
   }
 }
 

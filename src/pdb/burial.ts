@@ -27,15 +27,18 @@ const stretchAtoms = 1 << 15
 // smoothly from 1 beside the atom to 0 at the radius. Hydrogens and waters get a burial too, but don't add to any.
 // Each model is a structure of its own, so an atom is buried by its own model's atoms, in their first conformations,
 // and the percentiles come from the atoms shown at the defaults, so that showing more models or conformations
-// darkens none of them differently. The sums are worked out a stretch of atoms at a time, each step giving how many
-// atoms are done, so that a worker can answer its messages between stretches; the values come once every sum is
-// known, since the percentiles are taken over all of them, and nothing is given against percentiles that would shift
-export function* burialSteps(structure: AtomPlaces): Generator<number, Burial> {
+// darkens none of them differently. Where the chains stand apart, as a whole cell's molecules do, each written about
+// its own origin for its operators to place, each chain is a structure of its own, buried by its own atoms alone. The
+// sums are worked out a stretch of atoms at a time, each step giving how many atoms are done, so that a worker can
+// answer its messages between stretches; the values come once every sum is known, since the percentiles are taken
+// over all of them, and nothing is given against percentiles that would shift
+export function* burialSteps(structure: AtomPlaces, apart = false): Generator<number, Burial> {
   const { atoms, chains, models } = structure
   const { count, flags, positions } = atoms
-  // Each chain's model by its place among the models, and each model's atoms that bury others
-  const chainModels = Int32Array.from(chains.model, (model) => models.indexOf(model))
-  const burying: number[][] = models.map(() => [])
+  // The structure each chain is buried within, by its model's place among the models or by its own row where the
+  // chains stand apart, and each one's atoms that bury others
+  const chainModels = apart ? Int32Array.from(chains.model, (_, chain) => chain) : Int32Array.from(chains.model, (model) => models.indexOf(model))
+  const burying: number[][] = Array.from({ length: apart ? chains.model.length : models.length }, () => [])
   for (let atom = 0; atom < count; atom++) {
     if ((flags[atom] & (hydrogenFlag | waterFlag)) !== 0 || (flags[atom] & firstConformationFlag) === 0) continue
     burying[chainModels[chainOf(structure, atom)]].push(atom)

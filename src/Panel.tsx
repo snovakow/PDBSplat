@@ -2,6 +2,7 @@ import { button, folder, LevaInputs, useControls } from 'leva'
 import { useEffect } from 'react'
 import { atomText } from './atomText.ts'
 import { optionKeys, viewOptions, type Folder, type ViewOptions } from './options.ts'
+import { cells } from './pdb/cell.ts'
 import { assemblyChoices } from './pdb/placements.ts'
 import type { Structure } from './pdb/structure.ts'
 import { presetList, presets, withPreset } from './presets.ts'
@@ -144,7 +145,7 @@ export function Panel({ forceWebGL, setForceWebGL, renderer }: PanelProps) {
         options: exampleOptions,
         value: firstEntry,
         onChange: (example: string, _path, { fromPanel }) => {
-          if (fromPanel) void load(example)
+          if (fromPanel) void load(example, true)
         },
       },
       // Without the type, leva takes an ID like 1CRN for the number 1 with the unit CRN, as in 10px
@@ -212,10 +213,12 @@ export function Panel({ forceWebGL, setForceWebGL, renderer }: PanelProps) {
     set(tableValues(options))
   }, [setPreset, setAssembly, set, options, held])
 
-  // Once an entry has loaded, the ID field shows it, and so does the example list if it's one of the examples
+  // Once an entry has loaded, the ID field shows it, and so does the example list if it's one of the examples. A cell,
+  // which no ID typed loads, is shown by the list alone
   useEffect(() => {
     if (!id) return
-    set(examples.some((example) => example.id === id) ? { id, example: id } : { id })
+    const example = examples.some((listed) => listed.id === id)
+    set(cells.has(id) ? { example: id } : example ? { id, example: id } : { id })
   }, [set, id])
 
   // The checkbox follows the flag, which a WebGPU failure also sets

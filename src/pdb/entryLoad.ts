@@ -6,6 +6,7 @@
 import { measureBounds, RunningBounds, type StructureBounds } from './bounds.ts'
 import { StreamMerge, type LoadChoice, type MergedBatch, type MergedLevels } from './merge.ts'
 import { MmcifReader } from './mmcif.ts'
+import type { Placements } from './placements.ts'
 import { defaultAtoms, type ShownChoice, type Structure, type StructureBatch } from './structure.ts'
 
 // Where the RCSB's file server keeps every entry, which lets any site fetch its files
@@ -36,9 +37,9 @@ export interface LoadProgress {
 }
 
 // How the structure's columns were sized: from the size the gzip trailer gives, read before the atom table started
-// or once it had; from the compressed size, where the trailer couldn't be read or wasn't used; or not at all, where
-// the plain file came without its size
-export type Sizing = 'trailer' | 'late trailer' | 'estimate' | 'none'
+// or once it had; from the compressed size, where the trailer couldn't be read or wasn't used; not at all, where the
+// plain file came without its size; or from the rows its tables say they hold, where it's read whole
+export type Sizing = 'trailer' | 'late trailer' | 'estimate' | 'none' | 'counted'
 
 // What a load took: the file read, its compressed and inflated bytes, how its columns were sized and why the trailer
 // wasn't used where it wasn't, and how long the download took, the reading took between chunks, and the whole load
@@ -63,7 +64,8 @@ export interface LoadResult {
 // What a load hands on as it reads: the structure's rows and the blobs merged since the batch before, the bounds of
 // the default atoms so far, how many atoms the whole entry is expected to hold, the progress, the serial of the
 // request to merge again that its blobs answer, if they're merged afresh for one, and on the last batch alone, whose
-// bounds are worked out exactly, what the load took
+// bounds are worked out exactly, what the load took, and for an entry drawn only as its assembly, the placements of
+// that assembly, which the load worked out to find its bounds, or null
 export interface EntryBatch {
   structure: StructureBatch
   merged: MergedBatch
@@ -72,6 +74,7 @@ export interface EntryBatch {
   progress: LoadProgress
   answers: number | null
   report: LoadReport | null
+  placements: Placements | null
 }
 
 // A request to merge the levels again under another choice, by the layers its shown atoms are drawn in or in one
@@ -272,6 +275,7 @@ export async function loadEntry(id: string, choice: LoadChoice, options: LoadOpt
       progress: progressNow(),
       answers,
       report: last?.report ?? null,
+      placements: null,
     })
   }
   const batchAtNextResidue = () => {

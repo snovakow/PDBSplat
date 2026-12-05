@@ -10,10 +10,36 @@ import type { ShownAtoms, Structure } from '../pdb/structure.ts'
 import type { TablePaint } from './atomTable.ts'
 import { carrierFlag, covarianceSize, createPool, paintSize, shapeSize, slotPaintSize, type Pool } from './ellipsoidGeometry.ts'
 import { writeAtomShape } from './ellipsoids.ts'
-import { fixedLevel, levels, noGroup, PieceCosts, pixelsPerUnit, rasterPixels, vertexPixels, type Level } from './levels.ts'
+import {
+  bandsSize,
+  chainsPrice,
+  fixedLevel,
+  floorShare,
+  halfViewTangent,
+  levels,
+  noGroup,
+  PieceCosts,
+  pixelsAcross,
+  levelPixels,
+  rasterPixels,
+  vertexPixels,
+  type Level,
+} from './levels.ts'
 import { writeStart } from './morph.ts'
 import { recolorAt } from './placedAtoms.ts'
-import { grownTexel, hiddenTexel, planesSize, sphereInView, sphereSize, viewShare, visibleShare, type PieceTable } from './pieces.ts'
+import {
+  grownTexel,
+  hiddenTexel,
+  pieceGroups,
+  planesSize,
+  sphereInView,
+  sphereSize,
+  sphereWithin,
+  viewShare,
+  visibleShare,
+  type PieceGroups,
+  type PieceTable,
+} from './pieces.ts'
 import { poolSize, type SplatContent } from './splatContent.ts'
 
 // What the entry is drawn from while it's shown: a pool for each level, made the first time that level is built, what
@@ -28,9 +54,9 @@ export interface Stage {
 }
 
 // What the frames keep between them: a count of the frames that placed the pieces, whether they must be placed again
-// whatever the view, the view's widened planes, height and budget they were last placed for, the threshold found then
-// and what the pieces cost under it, the pieces' costs, made for as many pieces as there are, and how many pieces each
-// level draws, by its place among the levels
+// whatever the view, the view's widened planes, height and budget they were last placed for, the threshold found then,
+// the pieces' costs and the part each one listed there draws, made for as many pieces as there are, how many pieces
+// each level draws, by its place among the levels, and the pieces' groups, made again whenever they're placed afresh
 export interface Frames {
   frame: number
   stale: boolean
@@ -38,9 +64,10 @@ export interface Frames {
   height: number
   budget: number
   threshold: number
-  cost: number
   costs: PieceCosts
+  parts: Uint32Array
   drawn: number[]
+  grouped: Grouped | null
 }
 
 // The frames' state before any is drawn
@@ -52,9 +79,10 @@ export function startFrames(): Frames {
     height: 0,
     budget: Infinity,
     threshold: 0,
-    cost: 0,
     costs: new PieceCosts(0),
+    parts: new Uint32Array(0),
     drawn: levels.map(() => 0),
+    grouped: null,
   }
 }
 
@@ -110,6 +138,7 @@ export class ContentBuild {
     stepAtoms = buildStep,
   ) {
     this.stepAtoms = stepAtoms
+    content.finishLater()
     this.content = content
     this.structure = structure
     this.shown = shown
@@ -118,8 +147,9 @@ export class ContentBuild {
     this.slots = slots
   }
 
-  // Works on it until a time, a step at the least, and says whether it's done, every shown atom grown and painted from
-  // the inputs as they stand, or failed, as where the blobs don't match the atoms
+  // Works on it until a time, a step at the least, and says whether it's done, every shown atom grown, every part
+  // measured and placed piece's sphere made, and every shown atom painted from the inputs as they stand, or failed, as
+  // where the blobs don't match the atoms
   step(until: number, inputs: TablePaint | null, now: () => number = () => performance.now()): 'done' | 'failed' | 'going' {
     const { content, structure, shown } = this
     const { residue } = structure.atoms
@@ -131,6 +161,8 @@ export class ContentBuild {
         const part = complete ? shown : { mask: shown.mask, rows: shown.rows, count: end }
         if (!content.grow(structure, part, this.merged, this.center, this.slots, complete)) return 'failed'
         this.grown = end
+      } else if (content.unfinished) {
+        content.finishOnward(this.center, until, now)
       } else if (inputs && inputs.shown === shown && !content.paintedFrom(inputs)) {
         content.paintOnward(inputs, () => undefined)
       } else return 'done'
@@ -262,10 +294,11 @@ export function resizePools(
   merged: MergedLevels | null,
   meshes: readonly Mesh<Pool['geometry'], NodeMaterial>[][],
   copies = 1,
+  pieces = 0,
 ) {
   stage.pools.forEach((pool, index) => {
     if (!pool) return
-    const size = poolSize(structure, levels[index], merged, copies)
+    const size = poolSize(structure, levels[index], merged, copies, pieces)
     if (pool.capacity >= size && pool.capacity <= size * poolSlack) return
     const next = createPool(size, stage.table.capacity)
     for (const mesh of meshes[index] ?? []) mesh.geometry = next.geometry
@@ -296,24 +329,27 @@ const aheadShare = 0.8
 const aheadStep = 1 << 17
 
 // How many slots a pool keeps for pieces it doesn't draw from, beyond a quarter as many as those it does, before the
-// ones seen longest ago give theirs up, and how many slots between those held may lie free, beyond a quarter as many
-// as are held, before the pool is packed again. Every slot up to the last one held passes through the vertex stage at
-// every draw, a hidden one for about a fortieth of what a drawn one costs on a 2014 Mac mini, so what a pool keeps
-// for pieces drawn at other levels or out of view is bounded by what it draws
+// ones seen longest ago give theirs up, down to half as many so that a pool doesn't give some up at every frame a few
+// pieces leave the view, and how many slots between those held may lie free, beyond a quarter as many as are held,
+// before the pool is packed again. Every slot up to the last one held passes through the vertex stage at every draw, a
+// hidden one for about a fortieth of what a drawn one costs on a 2014 Mac mini, so what a pool keeps for pieces drawn
+// at other levels or out of view is bounded by what it draws
 const keptSlots = 1 << 16
 const freeSlots = 1 << 16
 
 // Takes out of each pool the pieces seen longest ago where it keeps too many it doesn't draw from, and packs one with
 // too many free slots, as a frame has placed the pieces. The pieces filled ahead this frame are kept, as they're seen
-// just before it
+// just before it. A pool holding no more than it may keep unseen has nothing to give up, but may still need packing,
+// as one does once the pieces a merge changed have left their slots
 function trim(stage: Stage, frame: number) {
   for (const pool of stage.pools) {
     if (!pool) continue
-    let drawn = 0
-    for (let piece = 0; piece < pool.pieceRoom; piece++) {
-      if (pool.slotOf(piece) >= 0 && pool.seenIn(piece) >= frame - 0.5) drawn += pool.heldBy(piece)
+    if (pool.heldTotal > keptSlots) {
+      const drawn = pool.heldSince(frame - 0.5)
+      const kept = Math.max(keptSlots, drawn / 4)
+      const unseen = pool.heldTotal - drawn
+      if (unseen > kept) pool.evict(frame - 0.5, unseen - kept / 2)
     }
-    pool.evict(frame - 0.5, Math.max(keptSlots, drawn / 4))
     if (pool.extent - pool.heldTotal > Math.max(freeSlots, pool.heldTotal / 4)) pool.compact()
   }
 }
@@ -324,11 +360,11 @@ function holds(stage: Stage, current: SplatContent, level: number, piece: number
   const pool = stage.pools[level]
   const owned = current.levels[level]
   if (!pool || !owned) return false
-  if (owned.spans.sizes[current.partOf(piece)] === 0) return true
   if (pool.slotOf(piece) >= 0) {
     pool.see(piece, frame)
     return true
   }
+  if (owned.spans.sizes[current.partOf(piece)] === 0) return true
   return fillPiece(pool, current, level, piece, frame)
 }
 
@@ -365,89 +401,337 @@ function finestDetail(stage: Stage, current: SplatContent) {
   return has(atomsLevel) ? 2 : 1
 }
 
-// Places every piece in the view: each one in view or within its margin drawn at its level, filled into that level's
-// pool where it isn't there yet, and every other piece hidden. Under a fixed Detail every piece is drawn at its level
-// whole. Under auto each piece's detail follows its size at its own distance under the threshold that fits the
-// budget, its cost fading across the margin, and its levels are filled ahead as far as it's about to grow either way.
-// A piece whose level can't be filled is drawn whole at the next coarser one it holds
-function place(stage: Stage, current: SplatContent, state: Frames, view: View) {
-  state.planes.set(view.widened)
-  state.height = view.height
-  state.budget = view.budget
-  state.stale = false
-  state.drawn.fill(0)
-  const frame = ++state.frame
-  // Each placed piece, by its sphere as placed, drawing its part's instances, sized as its part is
+// What the last placement left a group's members as: some drawn one way and some another; none drawn; or every one
+// drawn wholly at a level, by its place among the levels after these, from the slots it holds there, which the
+// table then says already
+const mixedGroup = 0
+const hiddenGroup = 1
+function steadyAt(level: number) {
+  return 2 + level
+}
+
+// Where a group lies in a frame's view: wholly outside the margin, across a side, wholly within the sides, or wholly
+// within them with every member's detail 0 under any threshold the frame may take
+const groupOut = 0
+const groupAcross = 1
+const groupWithin = 2
+const groupFar = 3
+
+// Where a piece of a group across a side or within the sides lies, as a frame's first pass over the pieces finds:
+// outside the margin, drawn at its chain's blobs at once, or listed
+const pieceOut = 0
+const piecePinned = 1
+const pieceListed = 2
+
+// The pieces' groups as the frames place them: the groups, the content they were made for, and for each group, how
+// many members it has, and what they give between them, the sum of their chain blobs' counts and of those blobs' mean
+// variances, the least start of their residues' bands and the least of their radii; where it lies in this frame's
+// view; how many of its members this frame draws wholly at its level; and what the last placement left its members
+// as. One group past the last holds the pieces that draw nothing, which lie outside every view. And where each piece
+// of a group across a side or within the sides lies
+interface Grouped {
+  content: SplatContent
+  groups: PieceGroups
+  sizes: Uint32Array
+  chainCounts: Float64Array
+  chainVariances: Float64Array
+  bandStarts: Float64Array
+  radii: Float64Array
+  lies: Uint8Array
+  whole: Uint32Array
+  left: Uint8Array
+  marks: Uint8Array
+}
+
+// Groups the pieces of the content afresh, each group's members' sums and least values taken under auto, and hides
+// the pieces that draw nothing
+function groupPieces(stage: Stage, current: SplatContent): Grouped {
   const spheres = current.pieceSpheres
-  const pieces = current.pieceTotal
-  if (current.detail !== 'auto') {
-    const level = fixedLevel(current.detail, current.offered)
-    for (let piece = 1; piece < pieces; piece++) {
-      const at = piece * sphereSize
-      const inView =
-        spheres[at + 3] >= 0 && sphereInView(view.widened, spheres[at], spheres[at + 1], spheres[at + 2], spheres[at + 3])
-      if (inView && current.levels[level]?.spans.sizes[current.partOf(piece)] && holds(stage, current, level, piece, frame)) {
-        show(stage, state, piece, level, grownTexel)
-      } else hidePiece(stage, piece)
+  const total = current.pieceTotal
+  const groups = pieceGroups(spheres, total)
+  const count = groups.starts.length - 1
+  const grouped: Grouped = {
+    content: current,
+    groups,
+    sizes: new Uint32Array(count + 1),
+    chainCounts: new Float64Array(count),
+    chainVariances: new Float64Array(count),
+    bandStarts: new Float64Array(count).fill(Infinity),
+    radii: new Float64Array(count).fill(Infinity),
+    lies: new Uint8Array(count + 1).fill(groupOut),
+    whole: new Uint32Array(count + 1),
+    left: new Uint8Array(count + 1),
+    marks: new Uint8Array(total),
+  }
+  const { pieceBands, pieceVariances } = current
+  const chainCounts = current.levels[chainsLevel]?.spans.sizes
+  for (let piece = 1; piece < total; piece++) {
+    const group = groups.of[piece]
+    grouped.sizes[group]++
+    if (group === count) {
+      hidePiece(stage, piece)
+      continue
     }
-    trim(stage, frame)
+    grouped.radii[group] = Math.min(grouped.radii[group], spheres[piece * sphereSize + 3])
+    if (current.detail !== 'auto') continue
+    const part = current.partOf(piece)
+    grouped.chainCounts[group] += chainCounts?.[part] ?? 0
+    grouped.chainVariances[group] += pieceVariances[part * levels.length + chainsLevel]
+    grouped.bandStarts[group] = Math.min(grouped.bandStarts[group], pieceBands[part * bandsSize])
+  }
+  grouped.left[count] = hiddenGroup
+  return grouped
+}
+
+// Says what a frame's placement leaves each group as: one outside the margin hidden, and another steady at a level
+// where it drew every member wholly there
+function leaveGroups(grouped: Grouped, level: number) {
+  const { lies, whole, left, sizes } = grouped
+  for (let group = 0; group < lies.length - 1; group++) {
+    if (lies[group] === groupOut) left[group] = hiddenGroup
+    else left[group] = whole[group] === sizes[group] ? steadyAt(level) : mixedGroup
+  }
+}
+
+// Draws a piece wholly at a level from the slots it holds there or fills, or hides it where it can't be filled,
+// counting it among its group's members drawn whole. A group the last placement left steady there has the table
+// saying so already
+function drawWhole(stage: Stage, current: SplatContent, state: Frames, grouped: Grouped, group: number, piece: number, level: number) {
+  if (!holds(stage, current, level, piece, state.frame)) {
+    hidePiece(stage, piece)
     return
   }
-  const finest = finestDetail(stage, current)
-  if (finest < 0) return
-  if (state.costs.capacity < pieces) state.costs = new PieceCosts(Math.ceil(pieces * 1.5))
-  const { costs } = state
+  grouped.whole[group]++
+  if (grouped.left[group] === steadyAt(level)) state.drawn[level]++
+  else show(stage, state, piece, level, grownTexel)
+}
+
+// How much over three quarters of the budget a lower bound on the pieces' price at their chain's blobs must come to
+// for the floor to be taken to hold without pricing them, as a share, well beyond what rounding the sums could move
+const floorMargin = 1e-9
+
+// How far below the last frame's threshold a frame first takes its own to lie at the least, so that the pieces
+// whose detail is 0 from there up needn't be listed. Where the threshold proves to lie lower, the frame lists again
+// from the level threshold, so the guess changes nothing found, and a zoom fast enough to take a fifth off it in a
+// frame costs that frame a second pass
+const lowestShare = 0.8
+
+// Places every piece in the view under a fixed Detail, each one in view or within its margin drawn wholly at its
+// level, filled into that level's pool where it isn't there yet, and every other piece hidden
+function placeFixed(stage: Stage, current: SplatContent, state: Frames, grouped: Grouped, view: View) {
+  const { groups, lies, left } = grouped
+  const groupOf = groups.of
+  const { widened } = view
+  const spheres = current.pieceSpheres
+  const level = fixedLevel(current.detail === 'auto' ? 'chains' : current.detail, current.offered)
+  const sizes = current.levels[level]?.spans.sizes
+  const pool = stage.pools[level]
+  const steady = steadyAt(level)
+  const total = current.pieceTotal
+  for (let group = 0; group < groups.starts.length - 1; group++) {
+    const at = group * sphereSize
+    const x = groups.spheres[at]
+    const y = groups.spheres[at + 1]
+    const z = groups.spheres[at + 2]
+    const radius = groups.spheres[at + 3]
+    if (!sphereInView(widened, x, y, z, radius)) lies[group] = groupOut
+    else lies[group] = sphereWithin(widened, x, y, z, radius) ? groupWithin : groupAcross
+  }
+  for (let piece = 1; piece < total; piece++) {
+    const group = groupOf[piece]
+    const lie = lies[group]
+    if (lie === groupOut) {
+      if (left[group] !== hiddenGroup) hidePiece(stage, piece)
+      continue
+    }
+    if (lie === groupWithin && left[group] === steady && pool?.keep(piece, state.frame)) {
+      grouped.whole[group]++
+      state.drawn[level]++
+      continue
+    }
+    const at = piece * sphereSize
+    const inView = lie === groupWithin || sphereInView(widened, spheres[at], spheres[at + 1], spheres[at + 2], spheres[at + 3])
+    if (inView && sizes?.[current.partOf(piece)]) drawWhole(stage, current, state, grouped, group, piece, level)
+    else hidePiece(stage, piece)
+  }
+  leaveGroups(grouped, level)
+}
+
+// Finds where each group lies in the view, and what the groups wholly in view cost at their chain's blobs at the least,
+// from the far side of their spheres
+function placeGroups(grouped: Grouped, view: View, tangent: number, raster: number) {
+  const { groups, lies } = grouped
+  const { eye, forward, planes, widened } = view
+  let least = 0
+  for (let group = 0; group < groups.starts.length - 1; group++) {
+    const at = group * sphereSize
+    const x = groups.spheres[at]
+    const y = groups.spheres[at + 1]
+    const z = groups.spheres[at + 2]
+    const radius = groups.spheres[at + 3]
+    if (!sphereInView(widened, x, y, z, radius)) lies[group] = groupOut
+    else if (!sphereWithin(planes, x, y, z, radius) || !sphereWithin(widened, x, y, z, radius)) lies[group] = groupAcross
+    else {
+      const depth = (x - eye[0]) * forward[0] + (y - eye[1]) * forward[1] + (z - eye[2]) * forward[2]
+      const pixels = pixelsAcross(view.height, tangent, depth + radius)
+      least += chainsPrice(pixels, 1, 1, raster, grouped.chainVariances[group], grouped.chainCounts[group])
+      lies[group] = groupWithin
+    }
+  }
+  return least
+}
+
+// Finds which groups wholly in view have every member's detail 0 under any threshold from the lowest up, the nearer
+// one its levels are filled ahead by among them: those whose nearest point, at their least radius, is for their least
+// band start
+function farGroups(grouped: Grouped, view: View, tangent: number, lowest: number) {
+  const { groups, lies } = grouped
   const { eye, forward } = view
+  const pinnedScale = lowest * aheadShare
+  for (let group = 0; group < groups.starts.length - 1; group++) {
+    if (lies[group] !== groupWithin && lies[group] !== groupFar) continue
+    const at = group * sphereSize
+    const x = groups.spheres[at] - eye[0]
+    const y = groups.spheres[at + 1] - eye[1]
+    const z = groups.spheres[at + 2] - eye[2]
+    const depth = x * forward[0] + y * forward[1] + z * forward[2]
+    const nearest = pixelsAcross(view.height, tangent, Math.max(depth - groups.spheres[at + 3], grouped.radii[group]))
+    lies[group] = nearest / pinnedScale <= grouped.bandStarts[group] ? groupFar : groupWithin
+  }
+}
+
+// What the first pass over the pieces finds: what those drawn at their chain's blobs at once cost there, where they're
+// priced, and what those listed cost there
+const listing = { pinned: 0, chains: 0 }
+
+// Lists the pieces in view whose detail may move under a threshold from the lowest up, in their own order, with their
+// shares, the pixels a unit spans at their distance and their parts, and marks every other piece of a group across a
+// side or within the sides as outside the margin or drawn at its chain's blobs at once, as a far group's are. Those
+// are priced there unless the floor holds already. A piece is sized at its centre's depth, and at its own radius where
+// it's nearer, so that one the camera is in is taken at the size it fills the view with
+function listPieces(current: SplatContent, state: Frames, grouped: Grouped, view: View, tangent: number, lowest: number, floored: boolean) {
+  const { costs, parts } = state
+  const { lies, marks } = grouped
+  const groupOf = grouped.groups.of
+  const { eye, forward, planes, widened } = view
+  const spheres = current.pieceSpheres
+  const { pieceBands, pieceVariances } = current
+  const chainCounts = current.levels[chainsLevel]?.spans.sizes
+  const { raster } = costs
+  const pinnedScale = lowest * aheadShare
+  const total = current.pieceTotal
+  let pinned = 0
+  let chains = 0
   costs.count = 0
-  costs.raster = view.layered ? rasterPixels.layered : rasterPixels.soft
-  for (let piece = 1; piece < pieces; piece++) {
+  for (let piece = 1; piece < total; piece++) {
+    const lie = lies[groupOf[piece]]
+    if (lie === groupOut || (lie === groupFar && floored)) continue
     const at = piece * sphereSize
     const x = spheres[at]
     const y = spheres[at + 1]
     const z = spheres[at + 2]
     const radius = spheres[at + 3]
-    if (radius < 0 || !sphereInView(view.widened, x, y, z, radius)) {
+    if (lie === groupAcross && !sphereInView(widened, x, y, z, radius)) {
+      marks[piece] = pieceOut
+      continue
+    }
+    const depth = (x - eye[0]) * forward[0] + (y - eye[1]) * forward[1] + (z - eye[2]) * forward[2]
+    const part = current.partOf(piece)
+    const pixels = pixelsAcross(view.height, tangent, Math.max(depth, radius))
+    const far = lie === groupFar || pixels / pinnedScale <= pieceBands[part * bandsSize]
+    if (far && floored) {
+      marks[piece] = piecePinned
+      continue
+    }
+    // Most pieces lie wholly in view, where both shares are all of them
+    const within = lie !== groupAcross || sphereWithin(planes, x, y, z, radius)
+    const weight = within ? 1 : viewShare(planes, widened, x, y, z, radius)
+    const visible = within ? 1 : visibleShare(planes, x, y, z, radius)
+    const price = chainsPrice(pixels, weight, visible, raster, pieceVariances[part * levels.length + chainsLevel], chainCounts?.[part] ?? 0)
+    if (far) {
+      marks[piece] = piecePinned
+      pinned += price
+      continue
+    }
+    marks[piece] = pieceListed
+    const k = costs.count++
+    costs.pieces[k] = piece
+    costs.weights[k] = weight
+    costs.visible[k] = visible
+    costs.pixels[k] = pixels
+    parts[k] = part
+    chains += price
+  }
+  listing.pinned = pinned
+  listing.chains = chains
+}
+
+// Gives each piece listed what its part has: its bands, its finest detail, and each level's count and variance
+function sizeListed(current: SplatContent, state: Frames, finest: number) {
+  const { costs, parts } = state
+  const { pieceBands, pieceVariances } = current
+  const atomCounts = current.levels[atomsLevel]?.spans.sizes
+  const residueCounts = current.levels[residuesLevel]?.spans.sizes
+  const chainCounts = current.levels[chainsLevel]?.spans.sizes
+  for (let k = 0; k < costs.count; k++) {
+    const part = parts[k]
+    for (let b = 0; b < bandsSize; b++) costs.bands[k * bandsSize + b] = pieceBands[part * bandsSize + b]
+    costs.finest[k] = finest
+    const listed = k * levels.length
+    costs.instances[listed + atomsLevel] = atomCounts?.[part] ?? 0
+    costs.instances[listed + residuesLevel] = residueCounts?.[part] ?? 0
+    costs.instances[listed + chainsLevel] = chainCounts?.[part] ?? 0
+    for (let level = 0; level < levels.length; level++) {
+      costs.variances[listed + level] = pieceVariances[part * levels.length + level]
+    }
+  }
+}
+
+// Draws each piece as the frame has placed it, in their own order: one outside the margin hidden, one marked drawn at
+// its chain's blobs there, and one listed at its detail under the threshold. A level that can't be filled gives way to
+// the next coarser the piece holds, wholly grown, which is what the level it gave way to starts from
+function drawPlaced(stage: Stage, current: SplatContent, state: Frames, grouped: Grouped, threshold: number) {
+  const { lies, left, marks, whole } = grouped
+  const groupOf = grouped.groups.of
+  const { costs, frame } = state
+  const chains = stage.pools[chainsLevel]
+  const steady = steadyAt(chainsLevel)
+  const total = current.pieceTotal
+  let k = 0
+  for (let piece = 1; piece < total; piece++) {
+    const group = groupOf[piece]
+    const lie = lies[group]
+    if (lie === groupOut) {
+      if (left[group] !== hiddenGroup) hidePiece(stage, piece)
+      continue
+    }
+    const mark = lie === groupFar ? piecePinned : marks[piece]
+    if (mark === pieceOut) {
       hidePiece(stage, piece)
       continue
     }
-    // A piece is sized at its centre's depth, and at its own radius where it's nearer, so that one the camera is in
-    // is taken at the size it fills the view with
-    const depth = (x - eye[0]) * forward[0] + (y - eye[1]) * forward[1] + (z - eye[2]) * forward[2]
-    const k = costs.count++
-    const part = current.partOf(piece)
-    costs.pieces[k] = piece
-    costs.weights[k] = viewShare(view.planes, view.widened, x, y, z, radius)
-    costs.visible[k] = visibleShare(view.planes, x, y, z, radius)
-    costs.pixels[k] = pixelsPerUnit(view.height, view.fov, Math.max(depth, radius))
-    costs.atomSizes[k] = current.pieceSizes[part * 2]
-    costs.residueSizes[k] = current.pieceSizes[part * 2 + 1]
-    costs.finest[k] = finest
-    for (let level = 0; level < levels.length; level++) {
-      costs.instances[k * levels.length + level] = current.levels[level]?.spans.sizes[part] ?? 0
-      costs.variances[k * levels.length + level] = current.pieceVariances[part * levels.length + level]
-    }
+    const detail = mark === piecePinned ? 0 : costs.detail(k++, threshold)
+    if (detail > 0) {
+      let level = levelAt(detail)
+      let grown = grownAt(detail)
+      while (level < chainsLevel && !holds(stage, current, level, piece, frame)) {
+        level++
+        grown = grownTexel
+      }
+      if (level === chainsLevel && !holds(stage, current, level, piece, frame)) hidePiece(stage, piece)
+      else show(stage, state, piece, level, grown)
+    } else if (left[group] === steady && chains?.keep(piece, frame)) {
+      whole[group]++
+      state.drawn[chainsLevel]++
+    } else drawWhole(stage, current, state, grouped, group, piece, chainsLevel)
   }
-  const threshold = costs.thresholdFor(budgetFor(stage, current, view.budget))
-  state.threshold = threshold
-  let cost = 0
-  for (let k = 0; k < costs.count; k++) {
-    const piece = costs.pieces[k]
-    const detail = costs.detail(k, threshold)
-    cost += costs.price(k, detail)
-    let level = levelAt(detail)
-    let grown = grownAt(detail)
-    // A level that can't be filled gives way to the next coarser the piece holds, wholly grown, which is what the level
-    // it gave way to starts from
-    while (level < chainsLevel && !holds(stage, current, level, piece, frame)) {
-      level++
-      grown = grownTexel
-    }
-    if (level === chainsLevel && !holds(stage, current, level, piece, frame)) hidePiece(stage, piece)
-    else show(stage, state, piece, level, grown)
-  }
-  state.cost = cost
-  // Then the levels each piece is about to reach, filled ahead and seen just before this frame, so that a fill this
-  // frame needs takes their slots only after any piece's that weren't
+  leaveGroups(grouped, chainsLevel)
+}
+
+// Fills the levels each piece listed is about to reach ahead, seen just before this frame, so that a fill this frame
+// needs takes their slots only after any piece's that weren't
+function fillAhead(stage: Stage, current: SplatContent, state: Frames, threshold: number) {
+  const { costs, frame } = state
   let ahead = aheadStep
   for (let k = 0; k < costs.count && ahead > 0; k++) {
     const piece = costs.pieces[k]
@@ -466,6 +750,61 @@ function place(stage: Stage, current: SplatContent, state: Frames, view: View) {
       }
     }
   }
+}
+
+// Places every piece in the view: each one in view or within its margin drawn at its level, filled into that level's
+// pool where it isn't there yet, and every other piece hidden. Under a fixed Detail every piece is drawn at its level
+// whole. Under auto each piece's detail follows its size at its own distance under the threshold that fits the
+// budget, its cost fading across the margin, and its levels are filled ahead as far as it's about to grow either way.
+// A piece whose level can't be filled is drawn whole at the next coarser one it holds. The pieces are taken in their
+// own order, and those of a group wholly outside the margin, or wholly within the view, by where the group lies
+function place(stage: Stage, current: SplatContent, state: Frames, view: View) {
+  const afresh = state.stale || state.grouped?.content !== current
+  state.planes.set(view.widened)
+  state.height = view.height
+  state.budget = view.budget
+  state.stale = false
+  state.drawn.fill(0)
+  const frame = ++state.frame
+  if (afresh) state.grouped = groupPieces(stage, current)
+  const grouped = state.grouped
+  if (!grouped) return
+  grouped.whole.fill(0)
+  if (current.detail !== 'auto') {
+    placeFixed(stage, current, state, grouped, view)
+    trim(stage, frame)
+    return
+  }
+  const finest = finestDetail(stage, current)
+  if (finest < 0) return
+  if (state.costs.capacity < current.pieceTotal) {
+    state.costs = new PieceCosts(Math.ceil(current.pieceTotal * 1.5))
+    state.parts = new Uint32Array(state.costs.capacity)
+  }
+  const { costs } = state
+  const budget = budgetFor(stage, current, view.budget)
+  costs.raster = view.layered ? rasterPixels.layered : rasterPixels.soft
+  const tangent = halfViewTangent(view.fov)
+  // Where the groups wholly in view cost enough at their chain's blobs for the floor to hold, whatever the rest cost,
+  // the pieces drawn at their chain's blobs needn't be priced
+  const least = placeGroups(grouped, view, tangent, costs.raster)
+  const floored = least > (1 - floorShare) * budget * (1 + floorMargin)
+  // The threshold the frame first takes its own to be no less than
+  let lowest = budget < Infinity && state.threshold < Infinity ? Math.max(levelPixels, state.threshold * lowestShare) : levelPixels
+  let threshold = levelPixels
+  for (;;) {
+    farGroups(grouped, view, tangent, lowest)
+    listPieces(current, state, grouped, view, tangent, lowest, floored)
+    sizeListed(current, state, finest)
+    // Where the floor holds without the pieces drawn at their chain's blobs priced, what they cost is at least the
+    // groups' lower bound less what the pieces listed cost there, which already makes it hold
+    threshold = costs.thresholdFor(budget, floored ? least - listing.chains : listing.pinned, lowest)
+    if (threshold > lowest || lowest === levelPixels) break
+    lowest = levelPixels
+  }
+  state.threshold = threshold
+  drawPlaced(stage, current, state, grouped, threshold)
+  fillAhead(stage, current, state, threshold)
   trim(stage, frame)
 }
 

@@ -31,7 +31,7 @@ export interface AtomTable {
 // What the atoms are painted from: the shown atoms and the structure they're from, Colour by and Burial, with each
 // atom's burial by its row, or null until it's worked out, Focus with the picked focus's key and Fade, the model
 // shown, or null for every model at once, with how many the entry has, Alternates, and whether what's painted is drawn
-// in layers
+// in layers, and how many binding sites have landed that were searched for between frames
 export interface TablePaint {
   shown: ShownAtoms
   structure: Structure
@@ -47,6 +47,7 @@ export interface TablePaint {
   layered: boolean
   // The placements drawn, among whose copies the ligands' Focus finds its binding site
   placements: Placements
+  sitesFound: number
 }
 
 // The table is as wide as the square root of the atom count rounded up, and as tall as it then needs; an empty one
@@ -75,7 +76,17 @@ const color = new Color()
 // What fades the atoms: the paint's inputs their alphas follow
 export type AlphaInputs = Pick<
   TablePaint,
-  'shown' | 'structure' | 'focus' | 'picked' | 'fade' | 'model' | 'modelCount' | 'conformations' | 'layered' | 'placements'
+  | 'shown'
+  | 'structure'
+  | 'focus'
+  | 'picked'
+  | 'fade'
+  | 'model'
+  | 'modelCount'
+  | 'conformations'
+  | 'layered'
+  | 'placements'
+  | 'sitesFound'
 >
 
 // Each atom's alpha, by its row, as a byte before it's clamped and rounded: from what fades it. An atom in focus has a
@@ -128,7 +139,8 @@ function sameBesideFade(a: AlphaInputs, b: AlphaInputs) {
     a.modelCount === b.modelCount &&
     a.conformations === b.conformations &&
     a.layered === b.layered &&
-    a.placements === b.placements
+    a.placements === b.placements &&
+    a.sitesFound === b.sitesFound
   )
 }
 

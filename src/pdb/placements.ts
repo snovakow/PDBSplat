@@ -9,7 +9,7 @@
 // the next applied once more than the one before
 
 import { vdwRadii } from './elements.ts'
-import { neighbourGrid } from './neighbours.ts'
+import { neighbourGrid, sphereGrid } from './neighbours.ts'
 import type { Spread, StructureBounds } from './bounds.ts'
 import { spaceGroupNamed, type SpaceGroup } from './spaceGroups.ts'
 import type { Assemblies, Crystal, Structure } from './structure.ts'
@@ -56,8 +56,10 @@ function operatorsOf(matrices: readonly (readonly number[])[]) {
   const identities = new Uint8Array(matrices.length)
   matrices.forEach((matrix, k) => {
     operators.set(matrix, k * operatorSize)
-    inverses.set(invert(matrix), k * operatorSize)
-    identities[k] = matrix.every((value, at) => value === identity[at]) ? 1 : 0
+    invertInto(matrix, inverses, k * operatorSize)
+    let same = true
+    for (let at = 0; at < operatorSize && same; at++) same = matrix[at] === identity[at]
+    identities[k] = same ? 1 : 0
   })
   return { operators, inverses, identities }
 }
@@ -134,13 +136,28 @@ export function compose(a: readonly number[], b: readonly number[]): number[] {
 
 // An operator's inverse, by the rotation's adjugate, as a file's rotation may not be orthonormal to its last digit
 export function invert(m: readonly number[]): number[] {
+  const out = new Array<number>(operatorSize)
+  invertInto(m, out, 0)
+  return out
+}
+
+// Writes an operator's inverse among the numbers given, from a place
+function invertInto(m: readonly number[], out: { [index: number]: number }, at: number) {
   const [a, b, c, d, e, f, g, h, i] = m
   const det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-  const r = [e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d].map(
-    (value) => value / det,
-  )
-  const shift = [0, 1, 2].map((row) => -(r[row * 3] * m[9] + r[row * 3 + 1] * m[10] + r[row * 3 + 2] * m[11]))
-  return [...r, ...shift]
+  out[at] = (e * i - f * h) / det
+  out[at + 1] = (c * h - b * i) / det
+  out[at + 2] = (b * f - c * e) / det
+  out[at + 3] = (f * g - d * i) / det
+  out[at + 4] = (a * i - c * g) / det
+  out[at + 5] = (c * d - a * f) / det
+  out[at + 6] = (d * h - e * g) / det
+  out[at + 7] = (b * g - a * h) / det
+  out[at + 8] = (a * e - b * d) / det
+  for (let row = 0; row < 3; row++) {
+    const r = at + row * 3
+    out[at + 9 + row] = -(out[r] * m[9] + out[r + 1] * m[10] + out[r + 2] * m[11])
+  }
 }
 
 // The operators an assembly's expressions name, by their IDs: those whose twelve numbers are all finite, as one with a
@@ -148,7 +165,9 @@ export function invert(m: readonly number[]): number[] {
 function knownOperators(assemblies: Assemblies) {
   const known = new Map<string, number[]>()
   for (const { id, matrix } of assemblies.operators) {
-    if (matrix.length === operatorSize && matrix.every(Number.isFinite)) known.set(id, matrix)
+    let finite = matrix.length === operatorSize
+    for (let at = 0; at < operatorSize && finite; at++) finite = Number.isFinite(matrix[at])
+    if (finite) known.set(id, matrix)
   }
   return known
 }
@@ -161,56 +180,100 @@ function knownOperators(assemblies: Assemblies) {
 // own followed by the IDs of the operators it's composed of, such as A-2 or A-1-62. The same object comes back for the
 // same chains and assembly
 export function assemblyPlacements(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, id: string): Placements | null {
+  const { found } = foundFor(structure)
+  const known = found.get(id)
+  if (known !== undefined) return known
+  const placements = makeAssembly(structure, id)
+  found.set(id, placements)
+  return placements
+}
+
+// Keeps the placements an assembly was found to make elsewhere, as a loader's worker finds those of an entry drawn only
+// as one assembly to frame it, so that the same chains and assembly give them without working them out again
+export function keepAssemblyPlacements(structure: Pick<Structure, 'assemblies' | 'chains'>, id: string, placements: Placements) {
+  foundFor(structure).found.set(id, placements)
+}
+
+const assembliesFound = new WeakMap<object, { assemblies: Assemblies; found: Map<string, Placements | null> }>()
+
+// The placements found so far for a structure's chains and assemblies
+function foundFor(structure: Pick<Structure, 'assemblies' | 'chains'>) {
   let byId = assembliesFound.get(structure.chains)
   if (byId?.assemblies !== structure.assemblies) {
     byId = { assemblies: structure.assemblies, found: new Map() }
     assembliesFound.set(structure.chains, byId)
   }
-  const known = byId.found.get(id)
-  if (known !== undefined) return known
-  const placements = makeAssembly(structure, id)
-  byId.found.set(id, placements)
-  return placements
+  return byId
 }
-
-const assembliesFound = new WeakMap<object, { assemblies: Assemblies; found: Map<string, Placements | null> }>()
 
 function makeAssembly(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs'>, id: string): Placements | null {
   const { assemblies, chains, runs } = structure
   const known = knownOperators(assemblies)
-  const copies = new Map<string, { matrix: number[]; labels: Set<string> }>()
+  // Each copy by the IDs of the operators it's composed of: its operator, a lone operator as it stands, and the label
+  // lists of the generators that build it
+  const copies = new Map<string, { matrix: readonly number[]; lists: (readonly string[])[] }>()
   for (const generator of assemblies.generators) {
     if (generator.assembly !== id) continue
     for (const ids of expandExpression(generator.expression)) {
+      const key = ids.join('-')
+      const copy = copies.get(key)
+      if (copy) {
+        if (!copy.lists.includes(generator.labels)) copy.lists.push(generator.labels)
+        continue
+      }
       const matrices = ids.map((name) => known.get(name))
       if (matrices.some((matrix) => matrix === undefined)) continue
-      const key = ids.join('-')
-      let copy = copies.get(key)
-      if (!copy) {
-        copy = { matrix: matrices.reduce<number[]>((product, matrix) => compose(product, matrix ?? identity), identity), labels: new Set() }
-        copies.set(key, copy)
-      }
-      for (const label of generator.labels) copy.labels.add(label)
+      const matrix =
+        matrices.length === 1 ? (matrices[0] ?? identity) : matrices.reduce<number[]>((product, next) => compose(product, next ?? identity), identity)
+      copies.set(key, { matrix, lists: [generator.labels] })
     }
   }
+  // Each run's place among the chains' runs, which lists them chain by chain, and each label chain's runs, so that a
+  // copy's runs are gathered from its labels and put in the chains' order, rather than sought among every chain's
+  const order = new Uint32Array(runs.count)
+  for (let k = 0; k < chains.runs.length; k++) order[chains.runs[k]] = k
+  const byLabel = new Map<string, number[]>()
+  for (let run = 0; run < runs.count; run++) {
+    const listed = byLabel.get(runs.label[run])
+    if (listed) listed.push(run)
+    else byLabel.set(runs.label[run], [run])
+  }
+  // The pieces the label chains listed make, one for each chain they hold runs of, in the chains' order, with the runs
+  // it holds, or null where it holds them all. They're worked out once for each generator's list, which every copy it
+  // alone builds shares, as a whole cell's hundred thousand copies come from a few thousand generators
+  const piecesOf = (labels: Iterable<string>) => {
+    const held: number[] = []
+    for (const label of new Set(labels)) for (const run of byLabel.get(label) ?? []) held.push(run)
+    held.sort((a, b) => order[a] - order[b])
+    const made: { chain: number; runs: Uint32Array | null }[] = []
+    for (let from = 0; from < held.length; ) {
+      const c = runs.chain[held[from]]
+      let to = from + 1
+      while (to < held.length && runs.chain[held[to]] === c) to++
+      made.push({ chain: c, runs: to - from === chains.firstRun[c + 1] - chains.firstRun[c] ? null : Uint32Array.from(held.slice(from, to)) })
+      from = to
+    }
+    return made
+  }
+  const listPieces = new Map<readonly string[], ReturnType<typeof piecesOf>>()
   const chain: number[] = [0]
   const operator: number[] = [0]
   const heldRuns: (Uint32Array | null)[] = [null]
   const names: string[] = ['']
-  const matrices: number[][] = [identity]
+  const matrices: (readonly number[])[] = [identity]
   let first = true
-  for (const [key, { matrix, labels }] of copies) {
+  for (const [key, { matrix, lists }] of copies) {
     matrices.push(matrix)
-    for (let c = 0; c < chains.count; c++) {
-      const held: number[] = []
-      const from = chains.firstRun[c]
-      const to = chains.firstRun[c + 1]
-      for (let k = from; k < to; k++) if (labels.has(runs.label[chains.runs[k]])) held.push(chains.runs[k])
-      if (held.length === 0) continue
-      chain.push(c)
+    let made = lists.length === 1 ? listPieces.get(lists[0]) : piecesOf(lists.flat())
+    if (!made) {
+      made = piecesOf(lists[0])
+      listPieces.set(lists[0], made)
+    }
+    for (const piece of made) {
+      chain.push(piece.chain)
       operator.push(matrices.length - 1)
-      heldRuns.push(held.length === to - from ? null : Uint32Array.from(held))
-      names.push(first ? chains.name[c] : `${chains.name[c]}-${key}`)
+      heldRuns.push(piece.runs)
+      names.push(first ? chains.name[piece.chain] : `${chains.name[piece.chain]}-${key}`)
     }
     first = false
   }
@@ -345,6 +408,8 @@ function drawsLattice(structure: Pick<Structure, 'crystal' | 'chains'>, placemen
 // chain out is a picture of its own. They're found once for the assemblies and the crystal a structure holds
 export function assemblyChoices(structure: Pick<Structure, 'assemblies' | 'chains' | 'runs' | 'crystal'>): AssemblyChoice[] {
   const { assemblies, crystal } = structure
+  // An entry always drawn as one assembly is offered no other
+  if (assemblies.only !== undefined) return []
   const found = choicesFound.get(assemblies)
   if (found?.crystal === crystal) return found.choices
   const choices: AssemblyChoice[] = []
@@ -542,16 +607,19 @@ export interface Strand {
   copies: number
 }
 
-// The placements an Assembly choice, Lattice and Copies draw: the assembly's where the panel offers it; otherwise, with
-// the entry on its asymmetric unit, the crystal's lattice over the block of cells where Lattice is on, given as its
-// block, and the entry gives a crystal; otherwise the strand of copies Copies lays where the entry holds a duplex,
-// given as its move and count; and otherwise the plain entry's
+// The placements an Assembly choice, Lattice and Copies draw: for an entry always drawn as one assembly, that one,
+// whatever they're set to; otherwise the assembly's where the panel offers it; otherwise, with the entry on its
+// asymmetric unit, the crystal's lattice over the block of cells where Lattice is on, given as its block, and the entry
+// gives a crystal; otherwise the strand of copies Copies lays where the entry holds a duplex, given as its move and
+// count; and otherwise the plain entry's
 export function placementsFor(
   structure: Pick<Structure, 'assemblies' | 'chains' | 'runs' | 'crystal'>,
   assembly: string,
   lattice: Block | null = null,
   strand: Strand | null = null,
 ): Placements {
+  const { only } = structure.assemblies
+  if (only !== undefined) return assemblyPlacements(structure, only) ?? plainPlacements(structure)
   const offered = assembly !== '' && assemblyChoices(structure).some((choice) => choice.id === assembly)
   if (offered) return assemblyPlacements(structure, assembly) ?? plainPlacements(structure)
   const latticed = lattice ? latticePlacements(structure, lattice) : null
@@ -671,36 +739,44 @@ interface ResidueSpheres {
 
 const residueSpheresFound = new WeakMap<object, ResidueSpheres>()
 
-function residueSpheres({ atoms, residues }: Pick<Structure, 'atoms' | 'residues'>): ResidueSpheres {
+// Writes one residue's sphere among the middles and reaches given, at the residue's place, leaving an empty one's be
+export function writeResidueSphere(
+  { atoms, residues }: Pick<Structure, 'atoms' | 'residues'>,
+  residue: number,
+  middles: Float64Array,
+  reaches: Float64Array,
+) {
+  const { positions } = atoms
+  let lowX = Infinity
+  let lowY = Infinity
+  let lowZ = Infinity
+  let highX = -Infinity
+  let highY = -Infinity
+  let highZ = -Infinity
+  for (let atom = residues.firstAtom[residue]; atom < residues.firstAtom[residue + 1]; atom++) {
+    const x = positions[atom * 3]
+    const y = positions[atom * 3 + 1]
+    const z = positions[atom * 3 + 2]
+    lowX = Math.min(lowX, x)
+    lowY = Math.min(lowY, y)
+    lowZ = Math.min(lowZ, z)
+    highX = Math.max(highX, x)
+    highY = Math.max(highY, y)
+    highZ = Math.max(highZ, z)
+  }
+  if (lowX > highX) return
+  middles[residue * 3] = (lowX + highX) / 2
+  middles[residue * 3 + 1] = (lowY + highY) / 2
+  middles[residue * 3 + 2] = (lowZ + highZ) / 2
+  reaches[residue] = Math.hypot(highX - lowX, highY - lowY, highZ - lowZ) / 2
+}
+
+export function residueSpheres({ atoms, residues }: Pick<Structure, 'atoms' | 'residues'>): ResidueSpheres {
   const known = residueSpheresFound.get(residues)
   if (known) return known
-  const { positions } = atoms
   const middles = new Float64Array(residues.count * 3)
   const reaches = new Float64Array(residues.count)
-  for (let residue = 0; residue < residues.count; residue++) {
-    let lowX = Infinity
-    let lowY = Infinity
-    let lowZ = Infinity
-    let highX = -Infinity
-    let highY = -Infinity
-    let highZ = -Infinity
-    for (let atom = residues.firstAtom[residue]; atom < residues.firstAtom[residue + 1]; atom++) {
-      const x = positions[atom * 3]
-      const y = positions[atom * 3 + 1]
-      const z = positions[atom * 3 + 2]
-      lowX = Math.min(lowX, x)
-      lowY = Math.min(lowY, y)
-      lowZ = Math.min(lowZ, z)
-      highX = Math.max(highX, x)
-      highY = Math.max(highY, y)
-      highZ = Math.max(highZ, z)
-    }
-    if (lowX > highX) continue
-    middles[residue * 3] = (lowX + highX) / 2
-    middles[residue * 3 + 1] = (lowY + highY) / 2
-    middles[residue * 3 + 2] = (lowZ + highZ) / 2
-    reaches[residue] = Math.hypot(highX - lowX, highY - lowY, highZ - lowZ) / 2
-  }
+  for (let residue = 0; residue < residues.count; residue++) writeResidueSphere({ atoms, residues }, residue, middles, reaches)
   const found = { middles, reaches }
   residueSpheresFound.set(residues, found)
   return found
@@ -731,7 +807,6 @@ function coincidences(structure: Pick<Structure, 'atoms' | 'residues' | 'runs' |
   const placed = new Float64Array((pieces.count + 1) * 3)
   const reaching: number[] = []
   const held = new Uint8Array(runs.count)
-  let farthest = 0
   for (let piece = 1; piece <= pieces.count; piece++) {
     let sphere = partSpheres.get(parts[piece])
     if (!sphere) {
@@ -753,7 +828,6 @@ function coincidences(structure: Pick<Structure, 'atoms' | 'residues' | 'runs' |
     if (sphere[3] < 0) continue
     for (let axis = 0; axis < 3; axis++) middles[piece * 3 + axis] = sphere[axis]
     reaches[piece] = sphere[3]
-    farthest = Math.max(farthest, reaches[piece])
     placePoint(placements.operators, pieces.operator[piece], middles, piece * 3, placed, piece * 3)
     reaching.push(piece)
   }
@@ -761,9 +835,9 @@ function coincidences(structure: Pick<Structure, 'atoms' | 'residues' | 'runs' |
   for (let run = 0; run < runs.count; run++) {
     if (held[run] === 1) for (let atom = runs.firstAtom[run]; atom < runs.firstAtom[run + 1]; atom++) members.push(atom)
   }
-  // The atoms in their chains' own frame, and the pieces by their placed middles
+  // The atoms in their chains' own frame, and the pieces by their placed spheres
   const grid = neighbourGrid(positions, samePlace, members)
-  const near = neighbourGrid(placed, 2 * farthest + samePlace, reaching)
+  const near = sphereGrid(placed, reaches, reaching)
   const holds = (piece: number, run: number) => pieces.runs[piece]?.includes(run) ?? runs.chain[run] === pieces.chain[piece]
   const searched = new Map<string, number[]>()
   const relative = new Float64Array(operatorSize)
@@ -798,9 +872,8 @@ function coincidences(structure: Pick<Structure, 'atoms' | 'residues' | 'runs' |
     const operator = pieces.operator[piece]
     const at = piece * 3
     piecePairs.length = 0
-    near.forEachWithin(placed[at], placed[at + 1], placed[at + 2], (candidate, distanceSquared) => {
-      const reach = reaches[piece] + reaches[candidate] + samePlace
-      if (pieces.operator[candidate] >= operator || distanceSquared > reach * reach) return
+    near.forEachMeeting(placed[at], placed[at + 1], placed[at + 2], reaches[piece] + samePlace, (candidate) => {
+      if (pieces.operator[candidate] >= operator) return
       relativeOperator(placements, operator, pieces.operator[candidate], relative)
       const key = `${parts[piece]}|${parts[candidate]}|${operatorKey(relative)}`
       let pairsFound = searched.get(key)
@@ -827,14 +900,18 @@ const leftOutFound = new WeakMap<Placements, WeakMap<Uint8Array, (Uint32Array | 
 // atom, as on an assembly's axis, or of another, so that each place is drawn once, by the earliest operator. Which is
 // kept depends only on the operators' order and the atoms shown, among which alone a pair counts, so that no atom
 // drawn is left out for one that isn't. The entry's own placements leave none out, as they place each atom once, and
-// atoms the entry itself writes at one place stand, as a pair under one operator isn't one the operators made
+// atoms the entry itself writes at one place stand, as a pair under one operator isn't one the operators made. An
+// entry drawn only as its assembly, a cell, is outside the rule: its operators pack different molecules side by side
+// rather than turn copies of one about shared axes, so two of its atoms within the tolerance are two real atoms where
+// the packing let molecules clash, a protein's on a lipid's, at distances running down to almost none, with no gap
+// such as an assembly's shows between the copies that coincide and the atoms that only clash, and both are drawn
 export function copiesLeftOut(
-  structure: Pick<Structure, 'atoms' | 'residues' | 'runs' | 'chains'>,
+  structure: Pick<Structure, 'atoms' | 'residues' | 'runs' | 'chains' | 'assemblies'>,
   placements: Placements,
   shown: Uint8Array,
 ): (Uint32Array | null)[] {
   const { pieces } = placements
-  if (placements.plain) return new Array<Uint32Array | null>(pieces.count + 1).fill(null)
+  if (placements.plain || structure.assemblies.only !== undefined) return new Array<Uint32Array | null>(pieces.count + 1).fill(null)
   let byShown = leftOutFound.get(placements)
   const known = byShown?.get(shown)
   if (known) return known
@@ -921,15 +998,96 @@ function placePieceAtoms(
 // never passes by an atom that reaches farthest
 const nearlyOne = 1 - 1e-9
 
+// How far a piece's bound is widened, in ångströms, so that rounding never passes by a piece that reaches farthest
+const boundSlack = 1e-6
+
+// The atoms of one part, or of one piece that leaves atoms out, among those at the rows given: how many, their mean,
+// their scatter about it (xx, xy, xz, yy, yz, zz) and the farthest any reaches from it, its own radius added
+interface Tally {
+  count: number
+  mean: [number, number, number]
+  scatter: Spread
+  reach: number
+}
+
+// Tallies the atoms given by their places, the first count of them
+function tallyOf(atoms: Uint32Array, places: Float64Array, count: number, radii: ArrayLike<number>, element: ArrayLike<number>): Tally {
+  let x = 0
+  let y = 0
+  let z = 0
+  for (let k = 0; k < count; k++) {
+    x += places[k * 3]
+    y += places[k * 3 + 1]
+    z += places[k * 3 + 2]
+  }
+  const share = count > 0 ? 1 / count : 0
+  const mean: Tally['mean'] = [x * share, y * share, z * share]
+  const scatter: Spread = [0, 0, 0, 0, 0, 0]
+  let reach = 0
+  for (let k = 0; k < count; k++) {
+    const dx = places[k * 3] - mean[0]
+    const dy = places[k * 3 + 1] - mean[1]
+    const dz = places[k * 3 + 2] - mean[2]
+    scatter[0] += dx * dx
+    scatter[1] += dx * dy
+    scatter[2] += dx * dz
+    scatter[3] += dy * dy
+    scatter[4] += dy * dz
+    scatter[5] += dz * dz
+    // The reach need only bound the atoms, so one whose centre lies within it less its own radius is passed by
+    const within = reach - radii[element[atoms[k]]]
+    if (!(within > 0 && dx * dx + dy * dy + dz * dz < within * within)) {
+      reach = Math.max(reach, Math.hypot(dx, dy, dz) + radii[element[atoms[k]]])
+    }
+  }
+  return { count, mean, scatter, reach }
+}
+
+// The tally of several tallies' atoms together, its reach bounding theirs: each scatter moved to the shared mean
+function joinedTally(tallies: Tally[]): Tally {
+  let count = 0
+  let x = 0
+  let y = 0
+  let z = 0
+  for (const tally of tallies) {
+    count += tally.count
+    x += tally.count * tally.mean[0]
+    y += tally.count * tally.mean[1]
+    z += tally.count * tally.mean[2]
+  }
+  const share = count > 0 ? 1 / count : 0
+  const mean: Tally['mean'] = [x * share, y * share, z * share]
+  const scatter: Spread = [0, 0, 0, 0, 0, 0]
+  let reach = 0
+  for (const tally of tallies) {
+    if (tally.count === 0) continue
+    const dx = tally.mean[0] - mean[0]
+    const dy = tally.mean[1] - mean[1]
+    const dz = tally.mean[2] - mean[2]
+    const n = tally.count
+    scatter[0] += tally.scatter[0] + n * dx * dx
+    scatter[1] += tally.scatter[1] + n * dx * dy
+    scatter[2] += tally.scatter[2] + n * dx * dz
+    scatter[3] += tally.scatter[3] + n * dy * dy
+    scatter[4] += tally.scatter[4] + n * dy * dz
+    scatter[5] += tally.scatter[5] + n * dz * dz
+    reach = Math.max(reach, Math.hypot(dx, dy, dz) + tally.reach)
+  }
+  return { count, mean, scatter, reach }
+}
+
 // The bounds of the placed copies of the atoms at the given rows, but those the pieces leave out of them, worked out
-// exactly, as the bounds of an entry's own atoms are. Each piece's atoms are placed afresh for each pass, as holding
-// every copy's would take far more room than placing them again takes time
+// exactly, as the bounds of an entry's own atoms are. Each run's atoms are tallied once, a part's tally is joined from
+// its runs', and each piece moves its part's tally by its operator, which turns the scatter and keeps the reach; a
+// piece that leaves atoms out is tallied alone. The radius then places, atom by atom, only the pieces whose tally could
+// reach past the farthest atom found, the farthest-reaching first, as holding every copy's atoms would take far more
+// room than placing a few again takes time
 export function placedBounds(structure: Structure, rows: ArrayLike<number>, placements: Placements): StructureBounds {
   const mask = new Uint8Array(structure.atoms.count)
   for (let i = 0; i < rows.length; i++) mask[rows[i]] = 1
   const radii = vdwRadii(structure.elements)
   const { element } = structure.atoms
-  const { pieces } = placements
+  const { pieces, operators, identities } = placements
   const { firstAtom } = structure.runs
   const left = copiesLeftOut(structure, placements, mask)
   let most = 0
@@ -941,24 +1099,104 @@ export function placedBounds(structure: Structure, rows: ArrayLike<number>, plac
   }
   const atoms = new Uint32Array(most)
   const places = new Float64Array(most * 3)
+  // Each piece's tally, shared by the pieces of one part, and whether it's tallied where the piece puts it
+  const tallies: Tally[] = []
+  const tallyOfPiece = new Uint32Array(pieces.count + 1)
+  const placedTally = new Uint8Array(pieces.count + 1)
+  const partTally = new Map<Uint32Array | number, number>()
+  // Each run's tally, in the structure's own frame, made when a part first holds the run
+  const { positions } = structure.atoms
+  const runTallies: (Tally | undefined)[] = []
+  const runTally = (run: number) => {
+    let count = 0
+    for (let atom = firstAtom[run]; atom < firstAtom[run + 1]; atom++) {
+      if (!mask[atom]) continue
+      atoms[count] = atom
+      places[count * 3] = positions[atom * 3]
+      places[count * 3 + 1] = positions[atom * 3 + 1]
+      places[count * 3 + 2] = positions[atom * 3 + 2]
+      count++
+    }
+    return tallyOf(atoms, places, count, radii, element)
+  }
+  for (let piece = 1; piece <= pieces.count; piece++) {
+    const leaves = left[piece]
+    const key = pieces.runs[piece] ?? pieces.chain[piece]
+    let index = leaves ? undefined : partTally.get(key)
+    if (index === undefined) {
+      if (leaves) {
+        const count = placePieceAtoms(structure, placements, piece, mask, leaves, atoms, places)
+        index = tallies.push(tallyOf(atoms, places, count, radii, element)) - 1
+        placedTally[piece] = 1
+      } else {
+        const held = pieceRuns(structure, pieces, piece)
+        const parts: Tally[] = []
+        for (let k = 0; k < held.length; k++) parts.push((runTallies[held[k]] ??= runTally(held[k])))
+        index = tallies.push(joinedTally(parts)) - 1
+        partTally.set(key, index)
+      }
+    }
+    tallyOfPiece[piece] = index
+  }
+  // Each piece's tally moved by its operator: its mean, and its scatter turned
+  const means = new Float64Array((pieces.count + 1) * 3)
+  const placedMean = (piece: number) => {
+    const { mean } = tallies[tallyOfPiece[piece]]
+    const operator = pieces.operator[piece]
+    if (placedTally[piece] === 1 || identities[operator] === 1) return mean
+    const o = operator * operatorSize
+    const [x, y, z] = mean
+    return [
+      operators[o] * x + operators[o + 1] * y + operators[o + 2] * z + operators[o + 9],
+      operators[o + 3] * x + operators[o + 4] * y + operators[o + 5] * z + operators[o + 10],
+      operators[o + 6] * x + operators[o + 7] * y + operators[o + 8] * z + operators[o + 11],
+    ]
+  }
   let count = 0
   let x = 0
   let y = 0
   let z = 0
   for (let piece = 1; piece <= pieces.count; piece++) {
-    const placed = placePieceAtoms(structure, placements, piece, mask, left[piece], atoms, places)
-    for (let k = 0; k < placed; k++) {
-      x += places[k * 3]
-      y += places[k * 3 + 1]
-      z += places[k * 3 + 2]
-    }
-    count += placed
+    const n = tallies[tallyOfPiece[piece]].count
+    const mean = placedMean(piece)
+    means[piece * 3] = mean[0]
+    means[piece * 3 + 1] = mean[1]
+    means[piece * 3 + 2] = mean[2]
+    x += n * mean[0]
+    y += n * mean[1]
+    z += n * mean[2]
+    count += n
   }
   const share = count > 0 ? 1 / count : 1
   const center: StructureBounds['center'] = [x * share, y * share, z * share]
-  let radius = 0
+  // The spread: each piece's scatter, turned, and its mean's offset from the centre, weighed by its atoms
   const sums = [0, 0, 0, 0, 0, 0]
+  const bounds = new Float64Array(pieces.count + 1)
   for (let piece = 1; piece <= pieces.count; piece++) {
+    const tally = tallies[tallyOfPiece[piece]]
+    if (tally.count === 0) {
+      bounds[piece] = -Infinity
+      continue
+    }
+    const dx = means[piece * 3] - center[0]
+    const dy = means[piece * 3 + 1] - center[1]
+    const dz = means[piece * 3 + 2] - center[2]
+    const n = tally.count
+    const operator = pieces.operator[piece]
+    const turned = placedTally[piece] === 1 || identities[operator] === 1 ? tally.scatter : turnedScatter(tally.scatter, operators, operator * operatorSize)
+    sums[0] += turned[0] + n * dx * dx
+    sums[1] += turned[1] + n * dx * dy
+    sums[2] += turned[2] + n * dx * dz
+    sums[3] += turned[3] + n * dy * dy
+    sums[4] += turned[4] + n * dy * dz
+    sums[5] += turned[5] + n * dz * dz
+    bounds[piece] = Math.hypot(dx, dy, dz) + tally.reach + boundSlack
+  }
+  // The radius: the pieces placed atom by atom, the farthest-reaching first, until none left could reach farther
+  const order = Uint32Array.from({ length: pieces.count }, (_, k) => k + 1).sort((a, b) => bounds[b] - bounds[a])
+  let radius = 0
+  for (const piece of order) {
+    if (bounds[piece] <= radius) break
     const placed = placePieceAtoms(structure, placements, piece, mask, left[piece], atoms, places)
     for (let k = 0; k < placed; k++) {
       const dx = places[k * 3] - center[0]
@@ -969,14 +1207,25 @@ export function placedBounds(structure: Structure, rows: ArrayLike<number>, plac
       if (!(within > 0 && dx * dx + dy * dy + dz * dz < within * within * nearlyOne)) {
         radius = Math.max(radius, Math.hypot(dx, dy, dz) + radii[element[atoms[k]]])
       }
-      sums[0] += dx * dx
-      sums[1] += dx * dy
-      sums[2] += dx * dz
-      sums[3] += dy * dy
-      sums[4] += dy * dz
-      sums[5] += dz * dz
     }
   }
   const spread: Spread = [sums[0] * share, sums[1] * share, sums[2] * share, sums[3] * share, sums[4] * share, sums[5] * share]
   return { center, radius, spread }
+}
+
+// A scatter turned by an operator's rotation, R S Rᵀ, the operator's numbers starting at the offset given
+function turnedScatter(scatter: Spread, operators: Float64Array, o: number): Spread {
+  const [xx, xy, xz, yy, yz, zz] = scatter
+  // S Rᵀ, column by column: its column j is S times row j of R
+  const column = (j: number) => {
+    const a = operators[o + j * 3]
+    const b = operators[o + j * 3 + 1]
+    const c = operators[o + j * 3 + 2]
+    return [xx * a + xy * b + xz * c, xy * a + yy * b + yz * c, xz * a + yz * b + zz * c]
+  }
+  const row = (i: number, v: number[]) => operators[o + i * 3] * v[0] + operators[o + i * 3 + 1] * v[1] + operators[o + i * 3 + 2] * v[2]
+  const c0 = column(0)
+  const c1 = column(1)
+  const c2 = column(2)
+  return [row(0, c0), row(0, c1), row(0, c2), row(1, c1), row(1, c2), row(2, c2)]
 }

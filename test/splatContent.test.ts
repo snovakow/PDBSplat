@@ -124,6 +124,7 @@ function inputsOf(structure: Structure) {
     conformations: options.conformations,
     layered: true,
     placements: plainPlacements(structure),
+    sitesFound: 0,
   }
   return { shown, choice, merged, paint }
 }

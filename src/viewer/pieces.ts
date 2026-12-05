@@ -94,33 +94,61 @@ export interface SplitPart {
   left: Uint32Array | null
 }
 
+// Where each run's stretch of the shown list starts, with the end of the last after them. The shown list holds the atoms
+// in the file's order, as a run's atoms are, so each run's shown atoms are one stretch of it
+export function runStarts(structure: Pick<Structure, 'runs'>, rows: Uint32Array) {
+  const { runs } = structure
+  const starts = new Uint32Array(runs.count + 1)
+  for (let run = 0; run <= runs.count; run++) starts[run] = lowerBound(rows, runs.firstAtom[run])
+  return starts
+}
+
+// Calls a visitor with each stretch of the shown list a run holds, given where each run's starts: its whole stretch, or
+// for a part that leaves some of its atoms out, by their rows in order, the stretches between them
+export function eachRunStretch(
+  rows: Uint32Array,
+  starts: Uint32Array,
+  firstAtom: Uint32Array,
+  run: number,
+  left: Uint32Array | null,
+  visit: (start: number, end: number) => void,
+) {
+  let start = starts[run]
+  const end = starts[run + 1]
+  if (start >= end) return
+  if (left) {
+    for (let k = lowerBound(left, firstAtom[run]); k < left.length && left[k] < firstAtom[run + 1]; k++) {
+      const at = lowerBound(rows, left[k])
+      if (at >= end || rows[at] !== left[k]) continue
+      if (at > start) visit(start, at)
+      start = at + 1
+    }
+  }
+  if (end > start) visit(start, end)
+}
+
 // The shown atoms, piece by piece: for each of a chain's runs, the stretch of the shown list that falls in it, and then
-// for each split part, the stretches of its runs, broken where it leaves an atom out. The shown list holds the atoms in
-// the file's order, as a run's atoms are, so each run's shown atoms are one stretch of it
+// for each split part, the stretches of its runs, broken where it leaves an atom out. A split part of a chain that
+// holds no shown atom holds none, which spares a cell's thousands of membrane groups while its molecules arrive
 export function atomSpans(structure: Structure, shown: ShownAtoms, splits: readonly SplitPart[] = []): PieceSpans {
   const { chains, runs } = structure
   const builder = new SpanBuilder(pieceCount(structure) + splits.length)
   const rows = shown.rows.subarray(0, shown.count)
-  const add = (run: number, left: Uint32Array | null = null) => {
-    let start = lowerBound(rows, runs.firstAtom[run])
-    const end = lowerBound(rows, runs.firstAtom[run + 1])
-    if (left) {
-      for (let k = lowerBound(left, runs.firstAtom[run]); k < left.length && left[k] < runs.firstAtom[run + 1]; k++) {
-        const at = lowerBound(rows, left[k])
-        if (at >= end || rows[at] !== left[k]) continue
-        builder.add(start, at)
-        start = at + 1
-      }
-    }
-    builder.add(start, end)
-  }
+  const starts = runStarts(structure, rows)
+  const add = (start: number, end: number) => builder.add(start, end)
+  const holds = new Uint8Array(chains.count)
   for (let chain = 0; chain < chains.count; chain++) {
     builder.open(chain + 1)
-    for (let k = chains.firstRun[chain]; k < chains.firstRun[chain + 1]; k++) add(chains.runs[k])
+    for (let k = chains.firstRun[chain]; k < chains.firstRun[chain + 1]; k++) {
+      const run = chains.runs[k]
+      if (starts[run + 1] > starts[run]) holds[chain] = 1
+      eachRunStretch(rows, starts, runs.firstAtom, run, null, add)
+    }
   }
   splits.forEach((split, k) => {
     builder.open(chains.count + 1 + k)
-    for (let r = 0; r < split.runs.length; r++) add(split.runs[r], split.left)
+    if (holds[split.chain] === 0) return
+    for (let r = 0; r < split.runs.length; r++) eachRunStretch(rows, starts, runs.firstAtom, split.runs[r], split.left, add)
   })
   return builder.finish()
 }
@@ -317,6 +345,18 @@ export interface PlacedLevel {
 // trace, and no larger than the root of three times its largest eigenvalue, itself no larger than the trace, and no turn
 // changes a trace
 export function placedLevel(level: DrawnLevel): PlacedLevel {
+  const steps = placedLevelSteps(level)
+  for (;;) {
+    const step = steps.next()
+    if (step.done) return step.value
+  }
+}
+
+// How many instances a placed level is made of between the points its making may stop at
+const instancesAStep = 1 << 14
+
+// The placed level made a step at a time, so that a build that makes one can go on between frames
+export function* placedLevelSteps(level: DrawnLevel): Generator<void, PlacedLevel> {
   const { spans, centreOf, shapeOf } = level
   const count = spans.end.reduce((most, end) => Math.max(most, end), 0)
   const centres = new Float64Array(count * 3)
@@ -328,6 +368,7 @@ export function placedLevel(level: DrawnLevel): PlacedLevel {
     const trace = Math.max(instanceShape[0] + instanceShape[3] + instanceShape[5], 0)
     reaches[i * 2] = surfaceDeviations * Math.sqrt(trace / 3) * (1 - boundSlack)
     reaches[i * 2 + 1] = surfaceDeviations * Math.sqrt(Math.sqrt(3) * trace) * (1 + boundSlack) + boundSlack
+    if ((i + 1) % instancesAStep === 0) yield
   }
   return { spans, centres, reaches, shapeOf }
 }
@@ -501,6 +542,132 @@ export function sphereInView(planes: Float64Array, x: number, y: number, z: numb
     if (planes[at] * x + planes[at + 1] * y + planes[at + 2] * z + planes[at + 3] < -radius) return false
   }
   return true
+}
+
+// Whether a sphere lies wholly within the side planes, where both its share on screen and its share of the view's cost
+// are all of it, so that a frame over many pieces works out neither for most of them
+export function sphereWithin(planes: Float64Array, x: number, y: number, z: number, radius: number) {
+  for (let side = 0; side < 4; side++) {
+    const at = side * 4
+    if (planes[at] * x + planes[at + 1] * y + planes[at + 2] * z + planes[at + 3] < radius) return false
+  }
+  return true
+}
+
+// How many pieces a group of them holds, about, where an entry has many
+const groupSize = 64
+
+// The pieces gathered into groups by the cell of a grid their spheres' centres lie in, each group with a sphere that
+// holds its members' spheres, so that a frame over many pieces can test a group against the view before any of its
+// members. A group's members are pieces in their own order, those of group g from starts[g] to starts[g + 1] in
+// members, its sphere is four floats as a piece's is, and each piece's group is given by its index. A piece that draws
+// nothing is in no group, which it's given as the count of groups
+export interface PieceGroups {
+  members: Uint32Array
+  starts: Uint32Array
+  spheres: Float64Array
+  of: Uint32Array
+}
+
+// How much a group's sphere is padded by beyond its members' spheres, as a share of it and in ångströms, so that a
+// group wholly within a plane or wholly outside it has every member so after rounding too
+const groupSlack = 1e-6
+
+// Groups the pieces below a count by their spheres, on a grid whose cells are the narrowest that make no more cells
+// than there are groups' worth of pieces, each group's sphere about the middle of the box around its members' spheres
+export function pieceGroups(spheres: Float64Array, total: number): PieceGroups {
+  let count = 0
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (let piece = 1; piece < total; piece++) {
+    const at = piece * sphereSize
+    if (spheres[at + 3] < 0) continue
+    count++
+    minX = Math.min(minX, spheres[at])
+    minY = Math.min(minY, spheres[at + 1])
+    minZ = Math.min(minZ, spheres[at + 2])
+    maxX = Math.max(maxX, spheres[at])
+    maxY = Math.max(maxY, spheres[at + 1])
+    maxZ = Math.max(maxZ, spheres[at + 2])
+  }
+  if (count === 0) return { members: new Uint32Array(0), starts: new Uint32Array(1), spheres: new Float64Array(0), of: new Uint32Array(total) }
+  const spanX = maxX - minX
+  const spanY = maxY - minY
+  const spanZ = maxZ - minZ
+  const cellsFor = (size: number) => (Math.floor(spanX / size) + 1) * (Math.floor(spanY / size) + 1) * (Math.floor(spanZ / size) + 1)
+  const wanted = Math.ceil(count / groupSize)
+  // A cell wider than the box makes one, and the narrowest that makes few enough lies between it and nothing
+  let wide = 2 * Math.max(spanX, spanY, spanZ, Number.MIN_VALUE)
+  let narrow = 0
+  for (let step = 0; step < 60; step++) {
+    const middle = (wide + narrow) / 2
+    if (cellsFor(middle) <= wanted) wide = middle
+    else narrow = middle
+  }
+  const size = wide
+  const nx = Math.floor(spanX / size) + 1
+  const ny = Math.floor(spanY / size) + 1
+  const cellOf = (at: number) =>
+    (Math.floor((spheres[at + 2] - minZ) / size) * ny + Math.floor((spheres[at + 1] - minY) / size)) * nx +
+    Math.floor((spheres[at] - minX) / size)
+  // Each cell's pieces, in their own order, by counting
+  const cells = cellsFor(size)
+  const cellStarts = new Uint32Array(cells + 1)
+  for (let piece = 1; piece < total; piece++) if (spheres[piece * sphereSize + 3] >= 0) cellStarts[cellOf(piece * sphereSize) + 1]++
+  let groups = 0
+  for (let cell = 0; cell < cells; cell++) {
+    if (cellStarts[cell + 1] > 0) groups++
+    cellStarts[cell + 1] += cellStarts[cell]
+  }
+  const members = new Uint32Array(count)
+  const filled = cellStarts.slice(0, cells)
+  for (let piece = 1; piece < total; piece++) {
+    if (spheres[piece * sphereSize + 3] >= 0) members[filled[cellOf(piece * sphereSize)]++] = piece
+  }
+  // The cells that hold any piece are the groups
+  const starts = new Uint32Array(groups + 1)
+  const groupSpheres = new Float64Array(groups * sphereSize)
+  const of = new Uint32Array(total).fill(groups)
+  let group = 0
+  for (let cell = 0; cell < cells; cell++) {
+    const first = cellStarts[cell]
+    const end = cellStarts[cell + 1]
+    if (end === first) continue
+    starts[group] = first
+    let lowX = Infinity
+    let lowY = Infinity
+    let lowZ = Infinity
+    let highX = -Infinity
+    let highY = -Infinity
+    let highZ = -Infinity
+    for (let m = first; m < end; m++) {
+      const at = members[m] * sphereSize
+      const radius = spheres[at + 3]
+      lowX = Math.min(lowX, spheres[at] - radius)
+      lowY = Math.min(lowY, spheres[at + 1] - radius)
+      lowZ = Math.min(lowZ, spheres[at + 2] - radius)
+      highX = Math.max(highX, spheres[at] + radius)
+      highY = Math.max(highY, spheres[at + 1] + radius)
+      highZ = Math.max(highZ, spheres[at + 2] + radius)
+    }
+    const x = (lowX + highX) / 2
+    const y = (lowY + highY) / 2
+    const z = (lowZ + highZ) / 2
+    let reach = 0
+    for (let m = first; m < end; m++) {
+      of[members[m]] = group
+      const at = members[m] * sphereSize
+      reach = Math.max(reach, Math.hypot(spheres[at] - x, spheres[at + 1] - y, spheres[at + 2] - z) + spheres[at + 3])
+    }
+    groupSpheres.set([x, y, z, reach * (1 + groupSlack) + groupSlack], group * sphereSize)
+    group++
+  }
+  starts[groups] = count
+  return { members, starts, spheres: groupSpheres, of }
 }
 
 // How much of a sphere lies within the view, given the view's side planes: on each side the share of its width that

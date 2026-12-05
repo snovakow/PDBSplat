@@ -21,7 +21,7 @@ import {
   type ShownChoice,
   type Structure,
 } from './pdb/structure.ts'
-import { hasLigands } from './viewer/focus.ts'
+import { hasLigands, whenSiteFound } from './viewer/focus.ts'
 import { tooManyPlaced } from './viewer/placedAtoms.ts'
 
 // How many atoms the chains a change of layers touches may hold for their blobs to be merged again on the page itself,
@@ -30,8 +30,8 @@ import { tooManyPlaced } from './viewer/placedAtoms.ts'
 // which the worker merges
 const quickMergeAtoms = 1 << 18
 
-// Entries the panel offers, smallest first, each of which tests something the others don't. The last two are giants,
-// streamed as they download
+// Entries the panel offers, smallest first, each of which tests something the others don't. The two after the HIV
+// capsid are giants, streamed as they download, and the last is a whole cell, which only this list loads
 export const examples: readonly { id: string; name: string }[] = [
   // 566 atoms: a dozen base pairs of DNA, two strands with phosphorus and 80 waters, long enough to stand upright
   { id: '1BNA', name: 'B-DNA' },
@@ -59,6 +59,9 @@ export const examples: readonly { id: string; name: string }[] = [
   { id: '9FQR', name: 'sperm axoneme' },
   // 11,167,649 atoms in 2,888 chains: the jumbo bacteriophage Goslar, whole
   { id: '36ZA', name: 'jumbo phage' },
+  // 2,969,548 atoms of 572 kinds of molecule, placed 131,518 times over: a whole Mycoplasma genitalium cell, with its
+  // genome, ribosomes, proteins and membrane, as cellPACK modelled it
+  { id: 'MGEN', name: 'whole cell' },
 ]
 
 // The antibody, whose four chains make a Y of three lobes, each chain in its own colour, the most striking shape among
@@ -208,6 +211,7 @@ let lastHeld: { structure: Structure; placements: Placements; holds: EntryHolds 
 export function entryHolds({ structure, placements }: Pick<State, 'structure' | 'placements'>): EntryHolds {
   if (lastHeld && lastHeld.structure === structure && lastHeld.placements === placements) return lastHeld.holds
   const { tallies } = structure
+  const alone = structure.assemblies.only === undefined
   const holds: EntryHolds = {
     models: structure.models.length > 1,
     alternates: tallies.alternates > 0,
@@ -215,8 +219,9 @@ export function entryHolds({ structure, placements }: Pick<State, 'structure' | 
     hydrogens: tallies.hydrogens > 0,
     ligands: hasLigands(structure, placements),
     assemblies: assemblyChoices(structure).length > 0,
-    lattice: crystalOf(structure) !== null,
-    duplex: duplexOf(structure) !== null,
+    // An entry always drawn as one assembly is drawn so whatever Lattice and Copies are set to
+    lattice: alone && crystalOf(structure) !== null,
+    duplex: alone && duplexOf(structure) !== null,
   }
   // A later snapshot of an entry as it arrives mostly holds what the one before did, which then comes back as it was
   const held = structure.arrival !== null && lastHeld?.structure.arrival === structure.arrival ? lastHeld.holds : undefined
@@ -269,12 +274,15 @@ interface State {
   status: Status
   error: string | null
   progress: LoadProgress | null
-  load: (id: string) => Promise<void>
+  // Loads an entry by its PDB ID, or a cell by its own where the Example list asks for it, as listed says
+  load: (id: string, listed?: boolean) => Promise<void>
   // The shown entry's residues and chains merged into blobs, under the choice of atoms and the layers they were merged
   // for, which the loader merges again on request; and its burial, null until the loader has worked it out
   merged: MergedLevels | null
   requestMerge: (choice: ShownChoice, layers: Uint8Array | null) => void
   burial: Burial | null
+  // How many binding sites searched for between frames have landed, each painting again what the ligands' Focus keeps
+  sitesFound: number
   options: ViewOptions
   setOptions: (changes: Partial<ViewOptions>) => void
   // The atom under the pointer and the one last clicked, both by their rows in the shown entry, which a new entry
@@ -325,10 +333,12 @@ function placementsOf(structure: Structure, placing: Placing) {
   return placementsFor(structure, placing.assembly, latticeBlock(placing), strandOf(structure, placing))
 }
 
-// The bounds of what placements draw: the entry's own for the plain entry's, and otherwise those of the copies of its
-// atoms at their defaults
+// The bounds of what placements draw: the entry's own for the plain entry's, and for an entry always drawn as one
+// assembly, whose own the loader works out as those of its copies; and otherwise those of the copies of its atoms at
+// their defaults
 function boundsOf(structure: Structure, placements: Placements, entryBounds: StructureBounds) {
-  return placements.plain ? entryBounds : placedBounds(structure, defaultAtoms(structure), placements)
+  if (placements.plain || structure.assemblies.only !== undefined) return entryBounds
+  return placedBounds(structure, defaultAtoms(structure), placements)
 }
 
 // The placements Assembly, Lattice and Copies draw for a structure, and the bounds of what they draw
@@ -379,6 +389,7 @@ export const useStore = create<State>()((set, get) => ({
   progress: null,
   merged: null,
   burial: null,
+  sitesFound: 0,
   options: openingOptions(reducedMotion),
   hovered: null,
   picked: null,
@@ -413,7 +424,7 @@ export const useStore = create<State>()((set, get) => ({
     set((state) => ({ picks: [...state.picks, pick] }))
     return () => set((state) => ({ picks: state.picks.filter((registered) => registered !== pick) }))
   },
-  load: async (id) => {
+  load: async (id, listed = false) => {
     const load = ++loads
     set({ status: 'loading', error: null, progress: null })
     const { hydrogens, waters, conformations, models: shownModels } = get().options
@@ -434,6 +445,7 @@ export const useStore = create<State>()((set, get) => ({
             if (get().structure === of) set({ burial: landed })
           },
         },
+        listed,
       )
       // A later call for the same entry shares its load, and the latest call alone takes it
       if (load !== loads) return
@@ -483,3 +495,6 @@ export const useStore = create<State>()((set, get) => ({
     )
   },
 }))
+
+// A binding site that lands after its search went on between frames has what the ligands' Focus keeps painted again
+whenSiteFound(() => useStore.setState((s) => ({ sitesFound: s.sitesFound + 1 })))

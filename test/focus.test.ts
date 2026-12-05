@@ -13,7 +13,7 @@ import {
   type AtomRecord,
   type Structure,
 } from '../src/pdb/structure.ts'
-import { bindingSite, focusTest, hasLigands, pickedKey } from '../src/viewer/focus.ts'
+import { bindingSite, focusTest, hasLigands, pickedKey, whenSiteFound } from '../src/viewer/focus.ts'
 
 // Which atoms each Focus keeps, on small residue sets built here, and the ligands' where an assembly places copies
 
@@ -174,7 +174,9 @@ void test('an entry without ligands keeps every atom, as does a model without th
   assert.equal(bindingSite(laterOnly), null)
 })
 
-void test("the ligands focus keeps a residue that a neighbouring copy's ligand holds, in every copy", () => {
+void test("the ligands focus keeps a residue that a neighbouring copy's ligand holds, in every copy", (t) => {
+  // A clock that stands still, so that the search among the copies ends within its first step however busy the machine
+  t.mock.method(performance, 'now', () => 0)
   // Chain A's ligand at the origin, and its serine 20 Å along x, beyond its own ligand's reach. The second copy, 16 Å
   // along, sets its ligand 4 Å from the first copy's serine
   const atoms = [
@@ -199,7 +201,35 @@ void test("the ligands focus keeps a residue that a neighbouring copy's ligand h
   assert.equal(hasLigands(entry, placements), true)
 })
 
-void test('placements that leave the ligands out keep every atom in focus, as an entry without ligands does', () => {
+void test('a search among the copies that outlasts a step keeps every atom until it lands between frames, then tells', async (t) => {
+  const atoms = [
+    ...residue('SER', 61, ['N', 'CA'], { x: 20 }),
+    ...residue('LEU', 88, ['N'], { x: 40 }),
+    ...residue('HEM', 142, ['FE'], { polymer: false, element: 'Fe', labelChain: 'B' }),
+  ]
+  const entry = structureOf(atoms, assembliesOf([['1', '(1,2)', ['A', 'B']]], [['1', identity], ['2', shift(16)]]))
+  const placements = placedBy(entry, '1')
+  // A clock that a step has always outrun by the time it's read again
+  let clock = 0
+  t.mock.method(performance, 'now', () => (clock += 10))
+  let told = 0
+  const landed = new Promise<void>((resolve) =>
+    whenSiteFound(() => {
+      told++
+      resolve()
+    }),
+  )
+  assert.equal(bindingSite(entry, placements), null)
+  assert.equal(focusTest(entry, 'ligands', null, placements), null)
+  // Asked again while it's under way, it isn't started again
+  assert.equal(bindingSite(entry, placements), null)
+  await landed
+  assert.equal(told, 1)
+  assert.deepEqual(inFocus(entry, 'ligands', null, placements), ['SER61 N', 'SER61 CA', 'HEM142 FE'])
+})
+
+void test('placements that leave the ligands out keep every atom in focus, as an entry without ligands does', (t) => {
+  t.mock.method(performance, 'now', () => 0)
   // Chain A's alanine 2 Å from chain B's ligand, the first assembly placing chain A alone and the second chain B
   const entry = structureOf(
     [...residue('ALA', 1, ['N', 'CA']), ...residue('HEM', 142, ['FE'], { polymer: false, chain: 'B', labelChain: 'B', x: 2 })],
@@ -217,7 +247,8 @@ void test('placements that leave the ligands out keep every atom in focus, as an
   assert.deepEqual(inFocus(entry, 'ligands', null, ligand), ['HEM142 FE'])
 })
 
-void test('a ligand placed under one operator alone holds residues through its own copy only', () => {
+void test('a ligand placed under one operator alone holds residues through its own copy only', (t) => {
+  t.mock.method(performance, 'now', () => 0)
   // The ligand at the origin and the protein around it, the second operator shifting a copy 16 Å along x. The lysine,
   // 12 Å before the ligand, lies 4 Å from it in the second copy; the aspartate, 12 Å after, would lie 4 Å from the
   // second copy's ligand

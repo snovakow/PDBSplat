@@ -523,6 +523,7 @@ void test("a load's end keeps the blobs merged for its entry since its last batc
       progress: { received: 1, total: 1, atoms: 4 },
       answers: null,
       report,
+      placements: null,
     },
   })
   const arrived = useStore.getState()

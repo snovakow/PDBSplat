@@ -124,6 +124,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
   // Where the pieces are placed, and how many times a chain is at most, which the pools are sized by
   const placements = useStore((s) => s.placements)
   const copies = copiesOf(placements)
+  const placedPieces = placements.plain ? 0 : placements.pieces.count
   const drawsMerged = buildsMerged(detail, structure, copies)
   // The atoms drawn: those shown, or where a merged level is built, those the loader's latest merge was made for while
   // the merge for the choice shown is on its way, so that what's drawn moves on with each merge that lands, however
@@ -148,6 +149,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
         conformations: drawnChoice.conformations,
         layered: compositeOf(s.options) === 'layered',
         placements: s.placements,
+        sitesFound: s.sitesFound,
       }),
     ),
   )
@@ -165,6 +167,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
           conformations: s.options.conformations,
           layered: compositeOf(s.options) === 'layered',
           placements: s.placements,
+          sitesFound: s.sitesFound,
         })
       : null,
   )
@@ -189,9 +192,10 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
   })
   // The bounds' centre, as they stand now, which the reach is measured from
   const centreNow = useEffectEvent((): [number, number, number] => [bounds.center.x, bounds.center.y, bounds.center.z])
-  // The structure as it stands now, and the blobs last merged
+  // The structure as it stands now, the blobs last merged and how many pieces are placed
   const structureNow = useEffectEvent(() => structure)
   const mergedNow = useEffectEvent(() => merged)
+  const placedPiecesNow = useEffectEvent(() => placedPieces)
   // Takes the paint of the content before, where it was painted for the same atoms from the same inputs
   const adoptNow = useEffectEvent((current: SplatContent, previous: SplatContent) => current.adoptPaint(previous, paint))
 
@@ -240,8 +244,9 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
     if (!places && drawsMerged) return
 
     const shape: AtomShape = { scale, thermal, ellipsoids }
-    if (structure.whole) resizePools(entry, structure, places, meshes.current, copies)
-    const slots = (level: Level) => entry.pools[levels.indexOf(level)]?.capacity ?? poolSize(structure, level, places, copies)
+    if (structure.whole) resizePools(entry, structure, places, meshes.current, copies, placedPieces)
+    const slots = (level: Level) =>
+      entry.pools[levels.indexOf(level)]?.capacity ?? poolSize(structure, level, places, copies, placedPieces)
     const previous = content.current
     let current = previous
     let changed: number[] | null
@@ -276,7 +281,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
     paintNow(current, entry)
     setDrawnReach(current.reachOnward() ?? current.reach)
     frames.current.stale = true
-  }, [structureObject, structure, shown, drawnChoice, drawsMerged, merged, scale, thermal, ellipsoids, detail, placements, copies])
+  }, [structureObject, structure, shown, drawnChoice, drawsMerged, merged, scale, thermal, ellipsoids, detail, placements, copies, placedPieces])
 
   // What's drawn goes with the component. The pointer's ray is tested against whatever content is drawn
   useEffect(() => {
@@ -302,7 +307,7 @@ export function ProteinSplats({ structureObject, budgetScale }: Props) {
     const made = levels.map((level, index) => {
       const levelMeshes: Mesh<Pool['geometry'], NodeMaterial>[] = []
       if (!built.includes(level) || (detail !== 'auto' && fitting[index] !== '1')) return levelMeshes
-      const pool = (entry.pools[index] ??= createPool(poolSize(latest, level, mergedNow(), copies), entry.table.capacity))
+      const pool = (entry.pools[index] ??= createPool(poolSize(latest, level, mergedNow(), copies, placedPiecesNow()), entry.table.capacity))
       const add = () => {
         const material = new NodeMaterial()
         material.vertexNode = ellipsoidVertex

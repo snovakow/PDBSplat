@@ -149,37 +149,67 @@ function huesByName() {
   return (name: string) => {
     let color = hues.get(name)
     if (!color) {
-      color = new Color().setHSL((hues.size * 0.618034) % 1, saturation, lightness)
+      color = dealtHue(hues.size, new Color())
       hues.set(name, color)
     }
     return color
   }
 }
 
+// The hue dealt a golden angle on from the one before, by its place in the order, written into a colour
+function dealtHue(place: number, color: Color) {
+  return color.setHSL((place * 0.618034) % 1, saturation, lightness)
+}
+
+// Each placements' recolors, with the structure and the shown atoms they were worked out for, as every content that
+// draws them under Colour by chain paints with them
+const recolorsFound = new WeakMap<Placements, { structure: Structure; shown: ShownAtoms; recolors: Float32Array | null }>()
+
 // Under Colour by chain, what takes each placed piece's paint from its chain's hue to its own: for each piece, its
 // chain's hue's red, green and blue, then its own, or null where every piece's is its chain's. The pieces take hues by
 // their names, as the chains do, in the pieces' order, those holding shown atoms first, which is the order an
 // assembly's copies come in, each copy's chains in the chains' order
 export function pieceRecolors(structure: Structure, shown: ShownAtoms, placements: Placements): Float32Array | null {
+  const found = recolorsFound.get(placements)
+  if (found?.structure === structure && found.shown === shown) return found.recolors
+  const recolors = makeRecolors(structure, shown, placements)
+  recolorsFound.set(placements, { structure, shown, recolors })
+  return recolors
+}
+
+function makeRecolors(structure: Structure, shown: ShownAtoms, placements: Placements): Float32Array | null {
   const chains = chainColors(structure, shown)
   const { pieces } = placements
   const { runs } = structure
   const rows = shown.rows.subarray(0, shown.count)
-  const hueOf = huesByName()
+  // Each name's place in the order the hues are dealt in
+  const places = new Map<string, number>()
+  const placeOf = (name: string) => {
+    let place = places.get(name)
+    if (place === undefined) {
+      place = places.size
+      places.set(name, place)
+    }
+    return place
+  }
+  // Whether each run holds a shown atom, and so each piece
+  const runShows = new Uint8Array(runs.count)
+  for (let run = 0; run < runs.count; run++) {
+    const at = lowerBound(rows, runs.firstAtom[run])
+    runShows[run] = at < rows.length && rows[at] < runs.firstAtom[run + 1] ? 1 : 0
+  }
   const shows = (piece: number) => {
     const held = pieceRuns(structure, pieces, piece)
-    for (let k = 0; k < held.length; k++) {
-      const at = lowerBound(rows, runs.firstAtom[held[k]])
-      if (at < rows.length && rows[at] < runs.firstAtom[held[k] + 1]) return true
-    }
+    for (let k = 0; k < held.length; k++) if (runShows[held[k]] === 1) return true
     return false
   }
-  for (let piece = 1; piece <= pieces.count; piece++) if (shows(piece)) hueOf(pieces.names[piece])
+  for (let piece = 1; piece <= pieces.count; piece++) if (shows(piece)) placeOf(pieces.names[piece])
   const recolors = new Float32Array((pieces.count + 1) * 6)
+  const to = new Color()
   let differs = false
   for (let piece = 1; piece <= pieces.count; piece++) {
     const from = chains[pieces.chain[piece]]
-    const to = hueOf(pieces.names[piece])
+    dealtHue(placeOf(pieces.names[piece]), to)
     from.toArray(recolors, piece * 6)
     to.toArray(recolors, piece * 6 + 3)
     differs ||= !from.equals(to)

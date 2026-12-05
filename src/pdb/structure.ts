@@ -124,6 +124,10 @@ export interface Assemblies {
   list: { id: string; oligomers: string }[]
   generators: { assembly: string; expression: string; labels: string[] }[]
   operators: { id: string; matrix: number[] }[]
+  // The assembly the entry is always drawn as, where its atoms as written are no picture of their own, as a model of a
+  // whole cell's molecules has each kind written once about its own origin for its operators to place; absent for an
+  // entry drawn as its file holds it unless an assembly is chosen
+  only?: string
 }
 
 export const noAssemblies: Assemblies = { list: [], generators: [], operators: [] }

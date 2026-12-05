@@ -209,6 +209,8 @@ export class Pool {
   private first: Int32Array
   private held: Uint32Array
   private seen: Float64Array
+  // The keys of the pieces an eviction orders, kept between them
+  private evicting = new Float64Array(0)
   // The stretches of free slots below the extent, sorted and apart, as starts and ends
   private readonly freeStarts: number[] = []
   private readonly freeEnds: number[] = []
@@ -289,6 +291,13 @@ export class Pool {
     this.seen[piece] = frame
   }
 
+  // Marks a piece as seen in a frame where it holds slots, saying whether it does
+  keep(piece: number, frame: number) {
+    if (this.first[piece] < 0) return false
+    this.seen[piece] = frame
+    return true
+  }
+
   // The frame a piece was last seen in
   seenIn(piece: number) {
     return this.seen[piece]
@@ -361,23 +370,31 @@ export class Pool {
     this.geometry.instanceCount = 0
   }
 
-  // Takes out the pieces not seen since a frame, the one seen longest ago first, until those left hold no more than a
-  // count of slots between them, so that what a pool keeps of pieces drawn elsewhere, which its draws still pass over,
-  // stays within bounds. It lists them only where some must go, as every frame that places the pieces asks it
-  evict(since: number, kept: number) {
-    let unseen = 0
-    for (let piece = 0; piece < this.first.length; piece++) {
-      if (this.first[piece] >= 0 && this.seen[piece] < since) unseen += this.held[piece]
+  // How many slots the pieces seen since a frame hold between them. A piece holding none counts none
+  heldSince(since: number) {
+    const { held, seen } = this
+    let count = 0
+    for (let piece = 0; piece < held.length; piece++) if (seen[piece] >= since) count += held[piece]
+    return count
+  }
+
+  // Takes out pieces not seen since a frame, the one seen longest ago first and between those seen in one frame the
+  // lowest numbered, until they've given up at least a count of slots, so that what a pool keeps of pieces drawn
+  // elsewhere, which its draws still pass over, stays within bounds. Each is keyed by when it was seen and then by its
+  // number in one exact double, as frames are seen in halves, so that one numeric sort orders them
+  evict(since: number, count: number) {
+    const room = this.first.length
+    if (this.evicting.length < room) this.evicting = new Float64Array(room)
+    const keys = this.evicting
+    let old = 0
+    for (let piece = 0; piece < room; piece++) {
+      if (this.first[piece] >= 0 && this.seen[piece] < since) keys[old++] = this.seen[piece] * 2 * room + piece
     }
-    if (unseen <= kept) return
-    const old: number[] = []
-    for (let piece = 0; piece < this.first.length; piece++) {
-      if (this.first[piece] >= 0 && this.seen[piece] < since) old.push(piece)
-    }
-    old.sort((a, b) => this.seen[a] - this.seen[b] || a - b)
-    for (const piece of old) {
-      if (unseen <= kept) break
-      unseen -= this.held[piece]
+    const sorted = keys.subarray(0, old).sort()
+    let given = 0
+    for (let i = 0; i < old && given < count; i++) {
+      const piece = sorted[i] % room
+      given += this.held[piece]
       this.hide(piece)
     }
   }

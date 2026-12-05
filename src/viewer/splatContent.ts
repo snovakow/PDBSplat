@@ -22,7 +22,7 @@ import { pieceRecolors } from './atomColors.ts'
 import { isPickable, paintAtoms, paintMergedRange, type TablePaint } from './atomTable.ts'
 import { covarianceSize, paintSize, surfaceDeviations } from './ellipsoidGeometry.ts'
 import { writeAtomShape, type AtomShape } from './ellipsoids.ts'
-import { drawnDiameter, levels, noGroup, type Grouping, type Level } from './levels.ts'
+import { bandsSize, detailBands, drawnDiameter, levels, noGroup, type Grouping, type Level } from './levels.ts'
 import { cutAlong } from './nearPlane.ts'
 import {
   atomSpans,
@@ -36,8 +36,11 @@ import {
   pieceSphere,
   PieceWalk,
   placedLevel,
+  placedLevelSteps,
   placedSphere,
   residueSpans,
+  runStarts,
+  eachRunStretch,
   sphereSize,
   spheresReach,
   lowerBound,
@@ -75,22 +78,25 @@ const drawnLayers = 2
 // How many instances an entry has at a level, at most, or is expected to have once it has all arrived: its atoms, or
 // its residues or chains, or the blobs merged for them, where those are more, as a residue or a chain has a blob in
 // each layer its atoms are drawn in; each as many times as its placements place a chain at most, and with a blob of
-// its own in each layer for each piece, as one holding only some of its chain's runs has, at the chains
-export function entryCount(structure: Structure, level: Level, merged: MergedLevels | null = null, copies = 1) {
+// its own in each layer for each piece, as one holding only some of its chain's runs has, at the chains. The chains
+// are no more than a blob in each layer for each of the pieces placed, where those are given, as a whole cell's few
+// kinds placed unevenly, one kind tens of thousands of times, are far fewer
+export function entryCount(structure: Structure, level: Level, merged: MergedLevels | null = null, copies = 1, pieces = 0) {
   const count =
     level === 'atoms'
       ? structure.atoms.count
       : level === 'residues'
         ? Math.max(structure.residues.count, merged?.residues.count ?? 0)
         : Math.max(structure.chains.count, merged?.chains.count ?? 0)
-  const placed = copies === 1 ? count : count * copies + (level === 'chains' ? structure.chains.count * copies * drawnLayers : 0)
+  let placed = copies === 1 ? count : count * copies + (level === 'chains' ? structure.chains.count * copies * drawnLayers : 0)
+  if (level === 'chains' && pieces > 0) placed = Math.min(placed, pieces * drawnLayers)
   return expectedOf(structure, placed)
 }
 
 // How many slots an entry's pool at a level is made with: as many as its instances, or as an entry still arriving is
 // expected to have with a margin, up to the level's capacity
-export function poolSize(structure: Structure, level: Level, merged: MergedLevels | null = null, copies = 1) {
-  const count = entryCount(structure, level, merged, copies)
+export function poolSize(structure: Structure, level: Level, merged: MergedLevels | null = null, copies = 1, pieces = 0) {
+  const count = entryCount(structure, level, merged, copies, pieces)
   return Math.max(1, Math.min(poolCapacity[level], structure.whole ? count : Math.ceil(count * arrivingMargin)))
 }
 
@@ -175,7 +181,8 @@ function grownFrom(earlier: TablePaint, later: TablePaint) {
     earlier.modelCount === later.modelCount &&
     earlier.conformations === later.conformations &&
     earlier.layered === later.layered &&
-    (earlier.placements === later.placements || (earlier.placements.plain && later.placements.plain))
+    (earlier.placements === later.placements || (earlier.placements.plain && later.placements.plain)) &&
+    earlier.sitesFound === later.sitesFound
   if (!same) return false
   const waited = wholeColorings.has(later.colorBy) || later.focus === 'ligands'
   return !waited || earlier.structure.whole === later.structure.whole
@@ -236,6 +243,39 @@ function widenSphere(level: DrawnLevel, piece: number, from: number, spheres: Fl
   }
 }
 
+// A stretch of a split part's shown atoms in one run, as its chain blobs are merged from it: in each layer, how many
+// atoms it has there, their weight, their weighted mean place, their weighted scatter about it, and the weighted sum of
+// their own covariances; and as they're painted from it: in each layer, their weight so far painted, and the weighted
+// sum of their paint
+const mergeTallySize = 2 + 3 + covarianceSize * 2
+const paintTallySize = 1 + paintSize
+
+// The work a build in steps leaves to its end, once all its atoms are in, as nothing draws its content before: the next
+// part to measure, under auto, and for a placed entry, the levels as a placed sphere reads them, each made a step at a
+// time, the one under way, and the next piece to make a sphere for
+interface FinishingWork {
+  measured: number
+  levels: PlacedLevel[]
+  making: Generator<void, PlacedLevel> | null
+  next: number
+}
+
+// How many parts are measured between the points a build in steps may stop at
+const partsAStep = 256
+
+// The stretches of the split parts' shown atoms in one run, each part's in turn, for the spans they were found in: each
+// one's part, by its place among the split parts, and its place among the distinct stretches, which parts holding one
+// run whole share; and each distinct stretch's first atom, by its place among the shown atoms, the one after its last,
+// and its chain
+interface SplitStretches {
+  of: PieceSpans
+  part: Uint32Array
+  stretch: Uint32Array
+  starts: Uint32Array
+  ends: Uint32Array
+  chains: Uint32Array
+}
+
 // The work of finding how far from the structure's centre the built levels' instances reach, exactly, a step at a
 // time: the pieces in order of how far their spheres reach, each one's instances tested in turn, until the next
 // sphere reaches no farther than the farthest instance found
@@ -261,10 +301,11 @@ export class SplatContent {
   shown: ShownAtoms
   merged: MergedLevels | null = null
   // The shown atoms' spans, which the pick walks at every level, each level's content, each shown atom's weight in its
-  // blobs, its van der Waals volume, and its paint, each piece's sphere, and which levels are offered, as their
-  // instances fit their pools. Under auto, for each piece, its atoms' and its residues' typical drawn diameters, which
-  // its detail follows, and for each level, in the levels' order, the sum of its instances' mean variances, a third of
-  // each covariance's trace, which its cost there is priced by
+  // blobs, its van der Waals volume, and its paint, each piece's sphere where the entry isn't placed, and which levels
+  // are offered, as their instances fit their pools. Under auto, for each piece, its atoms' and its residues' typical
+  // drawn diameters, which its detail follows, the scales its bands run between, as detailBands writes them from
+  // those, and for each level, in the levels' order, the sum of its instances' mean variances, a third of each
+  // covariance's trace, which its cost there is priced by
   atoms: PieceSpans = noPieces
   readonly levels: (LevelContent | null)[]
   weights = new Float32Array(0)
@@ -272,6 +313,7 @@ export class SplatContent {
   spheres = new Float64Array(0)
   readonly offered: boolean[] = levels.map(() => false)
   pieceSizes = new Float64Array(0)
+  pieceBands = new Float64Array(0)
   pieceVariances = new Float64Array(0)
   // The atoms' and residues' spans that the split parts leaving atoms out would have if they left none, which their
   // sizes are measured from, so that every copy of a chain measures alike whatever it leaves to an earlier copy, with
@@ -305,9 +347,13 @@ export class SplatContent {
   // blob for each of those residues' own blobs it takes the place of, with the shown atoms each is merged from and where
   // they're numbered from; each placed piece's part; each part's placed
   // pieces, as a list by the part and where each part's starts in it; each piece's sphere as it's placed; and under
-  // Colour by chain, each piece's paint taken from its chain's hue to its own
+  // Colour by chain, each piece's paint taken from its chain's hue to its own. Each chain's split parts, as a list by the
+  // chain and where each chain's starts in it, and the placed pieces' spheres a build in steps has still to make
   readonly placements: Placements | null
   readonly splits: SplitPart[] = []
+  private readonly chainSplits: { first: Uint32Array; parts: Uint32Array } | null = null
+  private stretches: SplitStretches | null = null
+  private finishing: FinishingWork | null = null
   private ownResidues: (OwnResidues | null)[] = []
   private ownBlobs: (Map<number, number> | null)[] = []
   private ownMembers: number[][] = []
@@ -365,6 +411,15 @@ export class SplatContent {
       const list = new Uint32Array(pieces.count)
       for (let piece = 1; piece <= pieces.count; piece++) list[filled[this.partOfPiece[piece]]++] = piece
       this.partPieces = { first, pieces: list }
+      const splitsFirst = new Uint32Array(chainCount + 1)
+      for (const { chain } of this.splits) splitsFirst[chain + 1]++
+      for (let chain = 0; chain < chainCount; chain++) splitsFirst[chain + 1] += splitsFirst[chain]
+      const splitsFilled = splitsFirst.slice(0, chainCount)
+      const splitsListed = new Uint32Array(this.splits.length)
+      this.splits.forEach(({ chain }, k) => {
+        splitsListed[splitsFilled[chain]++] = chainCount + 1 + k
+      })
+      this.chainSplits = { first: splitsFirst, parts: splitsListed }
     }
     this.entry = structure.arrival ?? structure
     this.structure = structure
@@ -445,15 +500,13 @@ export class SplatContent {
       visit(part)
       return
     }
-    const chainCount = this.structure.chains.count
     const visitPart = (of: number) => {
       for (let k = placed.first[of]; k < placed.first[of + 1]; k++) visit(placed.pieces[k])
     }
     visitPart(part)
-    if (part > chainCount) return
-    this.splits.forEach((split, k) => {
-      if (split.chain === part - 1) visitPart(chainCount + 1 + k)
-    })
+    const splits = this.chainSplits
+    if (!splits || part > this.structure.chains.count) return
+    for (let k = splits.first[part - 1]; k < splits.first[part]; k++) visitPart(splits.parts[k])
   }
 
   // The placed pieces of the parts given
@@ -472,8 +525,7 @@ export class SplatContent {
   // given the place in each drawn level its part's sphere was widened from, or below 0 for a level it wasn't, a piece
   // with a sphere widens it as its part's was, as that sphere depends on what it held before
   private placeSpheres(parts: readonly number[] | null = null, widenFrom: readonly number[] | null = null) {
-    const { placements } = this
-    if (!placements) return
+    if (!this.placements) return
     const total = this.pieceTotal
     let some = parts
     if (this.placed.length < total * sphereSize) {
@@ -482,24 +534,80 @@ export class SplatContent {
     }
     const drawn = this.drawnLevels()
     let levelsPlaced: PlacedLevel[] | null = null
+    const placedLevels = () => (levelsPlaced ??= drawn.map(placedLevel))
+    const place = (piece: number) => this.placeSphere(piece, drawn, widenFrom, placedLevels)
+    if (some) for (const part of some) this.eachPlaced(part, place)
+    else for (let piece = 1; piece < total; piece++) place(piece)
+  }
+
+  // Makes a placed piece's sphere, or widens the one it has, as placeSpheres says, from the levels drawn and, for a
+  // piece an operator turns, those levels as a placed sphere reads them
+  private placeSphere(piece: number, drawn: readonly DrawnLevel[], widenFrom: readonly number[] | null, placedLevels: () => PlacedLevel[]) {
+    const { placements } = this
+    if (!placements) return
     const { operators, identities } = placements
-    const placeSphere = (piece: number) => {
-      const operator = placements.pieces.operator[piece]
-      const part = this.partOfPiece[piece]
-      const at = piece * sphereSize
-      const turned = identities[operator] !== 1
-      if (widenFrom && this.placed[at + 3] >= 0) {
-        drawn.forEach((level, k) => {
-          if (widenFrom[k] < 0) return
-          widenSphere(turned ? levelPlacedBy(level, operators, operator) : level, part, widenFrom[k], this.placed, at)
-        })
-      } else if (turned) {
-        levelsPlaced ??= drawn.map(placedLevel)
-        placedSphere(levelsPlaced, part, operators, operator, this.placed, at)
-      } else pieceSphere(drawn, part, this.placed, at)
+    const operator = placements.pieces.operator[piece]
+    const part = this.partOfPiece[piece]
+    const at = piece * sphereSize
+    const turned = identities[operator] !== 1
+    if (widenFrom && this.placed[at + 3] >= 0) {
+      drawn.forEach((level, k) => {
+        if (widenFrom[k] < 0) return
+        widenSphere(turned ? levelPlacedBy(level, operators, operator) : level, part, widenFrom[k], this.placed, at)
+      })
+    } else if (turned) placedSphere(placedLevels(), part, operators, operator, this.placed, at)
+    else pieceSphere(drawn, part, this.placed, at)
+  }
+
+  // Leaves the parts' measures and the placed pieces' spheres, as a build in steps grows it, to be made once all its
+  // atoms are in, as nothing draws it before, rather than measuring a chain again and widening every copy's sphere at
+  // every step its atoms grow
+  finishLater() {
+    this.finishing = { measured: 1, levels: [], making: null, next: 1 }
+  }
+
+  // Whether what a build in steps left to its end is still to do
+  get unfinished() {
+    return this.finishing !== null
+  }
+
+  // Does a step of what a build in steps left to its end, until a time, a part or a piece at the least: each part's
+  // measures, then the levels as a placed sphere reads them and each placed piece's sphere in turn, and once all are
+  // made, how far they reach from the centre given. Says whether it's all done
+  finishOnward(center: [number, number, number], until: number, now: () => number): boolean {
+    const work = this.finishing
+    if (!work) return true
+    const parts = this.partsTotal()
+    while (this.detail === 'auto' && work.measured < parts) {
+      const from = work.measured
+      work.measured = Math.min(parts, from + partsAStep)
+      this.measurePieces(Array.from({ length: work.measured - from }, (_, k) => from + k))
+      if (now() >= until) return false
     }
-    if (some) for (const part of some) this.eachPlaced(part, placeSphere)
-    else for (let piece = 1; piece < total; piece++) placeSphere(piece)
+    if (!this.placements) {
+      this.finishing = null
+      return true
+    }
+    const drawn = this.drawnLevels()
+    while (work.levels.length < drawn.length) {
+      work.making ??= placedLevelSteps(drawn[work.levels.length])
+      const step = work.making.next()
+      if (step.done) {
+        work.levels.push(step.value)
+        work.making = null
+      }
+      if (now() >= until) return false
+    }
+    const total = this.pieceTotal
+    if (this.placed.length < total * sphereSize) this.placed = new Float64Array(total * sphereSize).fill(-1)
+    const placedLevels = () => work.levels
+    while (work.next < total) {
+      this.placeSphere(work.next++, drawn, null, placedLevels)
+      if (work.next < total && now() >= until) return false
+    }
+    this.finishing = null
+    this.reach = spheresReach(this.placed, total, center[0], center[1], center[2])
+    return true
   }
 
   // Whether it draws the placements given: a plain entry's, or the same placements
@@ -789,11 +897,11 @@ export class SplatContent {
       chains.spans = chainSpans(pieces, this.chainBlobs, drawnLayers)
     }
 
-    // The touched pieces' spheres widened to hold their new blobs, and their sizes, which levels are offered, and the
-    // exact reach worked out again
+    // The touched pieces' spheres widened to hold their new blobs, a placed entry's as placed alone, and their sizes,
+    // which levels are offered, and the exact reach worked out again
     const drawn = this.drawnLevels()
-    for (const piece of changed) {
-      for (let k = 1; k < drawn.length; k++) widenSphere(drawn[k], piece, 0, this.spheres)
+    if (!this.placements) {
+      for (const piece of changed) for (let k = 1; k < drawn.length; k++) widenSphere(drawn[k], piece, 0, this.spheres)
     }
     this.placeSpheres(changed, drawn.map((_, k) => (k === 0 ? -1 : 0)))
     this.measurePieces(changed)
@@ -996,28 +1104,31 @@ export class SplatContent {
     // The spheres of the pieces that changed, each about its first level and holding every level it draws
     // A piece with no sphere yet draws nothing, which its radius below 0 says. A piece new in this batch takes its sphere
     // from everything it draws, and one that had a sphere widens it to hold what it draws that's new: its new atoms,
-    // its new residues' blobs, and its chain's blob as it now stands
-    this.spheres = roomFor(this.spheres, pieces * sphereSize, (length) =>
-      new Float64Array(Math.max(length, this.spheres.length * 2)).fill(-1),
-    )
+    // its new residues' blobs, and its chain's blob as it now stands. A placed entry's pieces take theirs from their
+    // parts' instances as they're placed, so its parts make none of their own
     const drawn = this.drawnLevels()
     const firstNew = [from, firstResidueBlob, 0]
     const widenFrom = drawn.map((_, k) => firstNew[k === 0 ? 0 : levels.indexOf(this.built.filter((built) => built !== 'atoms')[k - 1])])
-    for (const piece of changed) {
-      if (this.spheres[piece * sphereSize + 3] < 0) {
-        pieceSphere(drawn, piece, this.spheres)
-        continue
+    if (!this.placements) {
+      this.spheres = roomFor(this.spheres, pieces * sphereSize, (length) =>
+        new Float64Array(Math.max(length, this.spheres.length * 2)).fill(-1),
+      )
+      for (const piece of changed) {
+        if (this.spheres[piece * sphereSize + 3] < 0) {
+          pieceSphere(drawn, piece, this.spheres)
+          continue
+        }
+        drawn.forEach((level, k) => widenSphere(level, piece, widenFrom[k], this.spheres))
       }
-      drawn.forEach((level, k) => widenSphere(level, piece, widenFrom[k], this.spheres))
     }
-    this.placeSpheres(changed, widenFrom)
+    if (!this.finishing) this.placeSpheres(changed, widenFrom)
     if (this.walk.pieces.length !== this.pieceTotal) this.walk = new PieceWalk(this.pieceTotal)
 
-    this.measurePieces(changed)
+    if (!this.finishing) this.measurePieces(changed)
     this.offer(slots)
     // How far the levels reach from the centre, from the spheres while the entry arrives and exactly once it has; a
-    // placed entry's from its pieces' placed spheres
-    this.reach = spheresReach(this.pieceSpheres, this.pieceTotal, center[0], center[1], center[2])
+    // placed entry's from its pieces' placed spheres, once they're made
+    if (!(this.finishing && this.placements)) this.reach = spheresReach(this.pieceSpheres, this.pieceTotal, center[0], center[1], center[2])
     this.reaching = structure.whole && !this.placements ? this.startReach(center) : null
     return this.placedOf(changed)
   }
@@ -1035,9 +1146,10 @@ export class SplatContent {
   countAt(level: number) {
     const owned = this.levels[level]
     if (!owned) return 0
-    if (!this.placements) return owned.blobs ? owned.blobs.grouping.count : this.shown.count
+    const placed = this.partPieces
+    if (!placed) return owned.blobs ? owned.blobs.grouping.count : this.shown.count
     let count = 0
-    for (let piece = 1; piece < this.pieceTotal; piece++) count += owned.spans.sizes[this.partOfPiece[piece]] ?? 0
+    for (let part = 1; part + 1 < placed.first.length; part++) count += (owned.spans.sizes[part] ?? 0) * (placed.first[part + 1] - placed.first[part])
     return count
   }
 
@@ -1068,11 +1180,15 @@ export class SplatContent {
     if (this.detail !== 'auto') return
     const count = this.partsTotal()
     this.pieceSizes = roomFor(this.pieceSizes, count * 2, (length) => new Float64Array(Math.max(length, this.pieceSizes.length * 2)))
+    this.pieceBands = roomFor(this.pieceBands, count * bandsSize, (length) =>
+      new Float64Array(Math.max(length, this.pieceBands.length * 2)),
+    )
     this.pieceVariances = roomFor(this.pieceVariances, count * levels.length, (length) =>
       new Float64Array(Math.max(length, this.pieceVariances.length * 2)),
     )
-    const { structure, shown, radii, shape, pieceSizes, pieceVariances } = this
+    const { structure, shown, radii, shape, pieceSizes, pieceBands, pieceVariances } = this
     const sample = new Float64Array(pieceSample)
+    const bands = new Float64Array(bandsSize)
     // The instances at a level a piece owns, as one list through its stretches, by their places in it
     const instanceAt = (spans: PieceSpans, piece: number, place: number) => {
       for (let s = spans.first[piece]; s < spans.first[piece + 1]; s++) {
@@ -1128,6 +1244,8 @@ export class SplatContent {
         }
         if (sampled > 0) pieceSizes[piece * 2 + 1] = Math.max(median(sampled), atomSize)
       }
+      detailBands(bands, pieceSizes[piece * 2], pieceSizes[piece * 2 + 1])
+      pieceBands.set(bands, piece * bandsSize)
     }
   }
 
@@ -1259,20 +1377,97 @@ export class SplatContent {
     return blob === this.chainBlobs[chain * drawnLayers] ? 0 : 1
   }
 
-  // Calls a visitor with each shown atom of each split part, by its place among the shown atoms, with the blob of its
-  // split part it's in, or none
-  private eachSplitAtom(visit: (i: number, blob: number) => void) {
-    const chainCount = this.structure.chains.count
-    const { atoms } = this
-    this.splits.forEach(({ chain }, k) => {
-      const part = chainCount + 1 + k
-      for (let s = atoms.first[part]; s < atoms.first[part + 1]; s++) {
-        for (let i = atoms.start[s]; i < atoms.end[s]; i++) {
-          const layer = this.chainLayerOf(i, chain)
-          visit(i, layer < 0 ? noGroup : this.chainBlobs[(part - 1) * drawnLayers + layer])
-        }
+  // The stretches of the split parts' shown atoms in one run, found once for their spans. Split parts that hold one run
+  // whole share its stretch, as a cell's membrane groups share its lipids, so that what's tallied of a stretch once
+  // serves every part that holds it
+  private splitStretches(): SplitStretches {
+    if (this.stretches?.of === this.atoms) return this.stretches
+    const { runs } = this.structure
+    const rows = this.shown.rows.subarray(0, this.shown.count)
+    const starts = runStarts(this.structure, rows)
+    let bound = 0
+    for (const { runs: held, left } of this.splits) bound += held.length + (left?.length ?? 0)
+    const part = new Uint32Array(bound)
+    const stretch = new Uint32Array(bound)
+    const firsts = new Uint32Array(bound)
+    const ends = new Uint32Array(bound)
+    const chains = new Uint32Array(bound)
+    // Each run's whole stretch, once it's listed, by its place among the distinct ones
+    const whole = new Int32Array(runs.count).fill(-1)
+    let listed = 0
+    let distinct = 0
+    let k = 0
+    let run = 0
+    const list = (start: number, end: number) => {
+      const all = start === starts[run] && end === starts[run + 1]
+      let index = all ? whole[run] : -1
+      if (index < 0) {
+        index = distinct++
+        firsts[index] = start
+        ends[index] = end
+        chains[index] = this.splits[k].chain
+        if (all) whole[run] = index
       }
-    })
+      part[listed] = k
+      stretch[listed++] = index
+    }
+    for (k = 0; k < this.splits.length; k++) {
+      const { runs: held, left } = this.splits[k]
+      for (let r = 0; r < held.length; r++) {
+        run = held[r]
+        eachRunStretch(rows, starts, runs.firstAtom, run, left, list)
+      }
+    }
+    this.stretches = {
+      of: this.atoms,
+      part: part.subarray(0, listed),
+      stretch: stretch.subarray(0, listed),
+      starts: firsts.subarray(0, distinct),
+      ends: ends.subarray(0, distinct),
+      chains: chains.subarray(0, distinct),
+    }
+    return this.stretches
+  }
+
+  // Tallies a stretch of a chain's shown atoms into the tallies at a place, each atom in its layer among the chain's
+  // blobs, as its split parts' chain blobs are merged from it: the mean place first, and then the scatter about it
+  private mergeTally(start: number, end: number, chain: number, tally: Float64Array, into: number) {
+    const { structure, shown, radii, shape } = this
+    const { positions } = structure.atoms
+    for (let i = start; i < end; i++) {
+      const layer = this.chainLayerOf(i, chain)
+      if (layer < 0) continue
+      const at = into + layer * mergeTallySize
+      const atom = shown.rows[i]
+      const weight = this.weights[i]
+      tally[at]++
+      tally[at + 1] += weight
+      for (let k = 0; k < 3; k++) tally[at + 2 + k] += weight * positions[atom * 3 + k]
+    }
+    for (let layer = 0; layer < drawnLayers; layer++) {
+      const at = into + layer * mergeTallySize
+      if (tally[at + 1] > 0) for (let k = 0; k < 3; k++) tally[at + 2 + k] /= tally[at + 1]
+    }
+    for (let i = start; i < end; i++) {
+      const layer = this.chainLayerOf(i, chain)
+      if (layer < 0) continue
+      const at = into + layer * mergeTallySize
+      const atom = shown.rows[i]
+      const weight = this.weights[i]
+      const dx = positions[atom * 3] - tally[at + 2]
+      const dy = positions[atom * 3 + 1] - tally[at + 3]
+      const dz = positions[atom * 3 + 2] - tally[at + 4]
+      const scatter = at + 5
+      tally[scatter] += weight * dx * dx
+      tally[scatter + 1] += weight * dx * dy
+      tally[scatter + 2] += weight * dx * dz
+      tally[scatter + 3] += weight * dy * dy
+      tally[scatter + 4] += weight * dy * dz
+      tally[scatter + 5] += weight * dz * dz
+      writeAtomShape(atomShape, 0, structure, atom, radii, shape)
+      const shapes = scatter + covarianceSize
+      for (let k = 0; k < covarianceSize; k++) tally[shapes + k] += weight * atomShape[k]
+    }
   }
 
   // Merges each split part's own residue blobs, for each residue it leaves some shown atoms out of and keeps others, one
@@ -1412,13 +1607,12 @@ export class SplatContent {
   // Merges each split part's own chain blobs, one in each layer its shown atoms are drawn in, as the chains' own are
   // merged: the centre their weighted mean, and the covariance their scatter about it plus the weighted mean of their
   // own covariances, each carried by its part's residue blob nearest its centre. They're numbered after the chains'
-  // own blobs, whose columns are copied to hold them, and painted from their atoms
+  // own blobs, whose columns are copied to hold them, and painted from their atoms. Each is joined from the tallies of
+  // the stretches of its atoms in one run, so that a run many parts hold is gone through once
   private mergeSplits() {
     const chains = this.levels[2]
     if (this.splits.length === 0 || !chains?.blobs) return
-    const { structure, shown, radii, shape } = this
-    const { positions } = structure.atoms
-    const chainCount = structure.chains.count
+    const chainCount = this.structure.chains.count
     const base = chains.blobs.grouping.count
     const needed = (chainCount + this.splits.length) * drawnLayers
     if (this.chainBlobs.length < needed) {
@@ -1426,45 +1620,66 @@ export class SplatContent {
       grown.set(this.chainBlobs)
       this.chainBlobs = grown
     }
+    // Each stretch of the split parts' atoms tallied once, however many parts share it, and joined into each part's blobs
+    const stretches = this.splitStretches()
+    const stride = drawnLayers * mergeTallySize
+    const tallies = new Float64Array(stretches.starts.length * stride)
+    stretches.starts.forEach((start, d) => this.mergeTally(start, stretches.ends[d], stretches.chains[d], tallies, d * stride))
+    const listed = stretches.part.length
     // Each split part's blob in each layer it has atoms in, numbered on from the chains' own
+    const counts = new Float64Array(this.splits.length * drawnLayers)
+    for (let n = 0; n < listed; n++) {
+      const k = stretches.part[n]
+      const at = stretches.stretch[n] * stride
+      for (let layer = 0; layer < drawnLayers; layer++) counts[k * drawnLayers + layer] += tallies[at + layer * mergeTallySize]
+    }
     let total = base
-    this.splits.forEach(({ chain }, k) => {
+    this.splits.forEach((_, k) => {
       const part = chainCount + 1 + k
-      const present = [false, false]
-      for (let s = this.atoms.first[part]; s < this.atoms.first[part + 1]; s++) {
-        for (let i = this.atoms.start[s]; i < this.atoms.end[s]; i++) {
-          const layer = this.chainLayerOf(i, chain)
-          if (layer >= 0) present[layer] = true
-        }
+      for (let layer = 0; layer < drawnLayers; layer++) {
+        this.chainBlobs[(part - 1) * drawnLayers + layer] = counts[k * drawnLayers + layer] > 0 ? total++ : -1
       }
-      for (let layer = 0; layer < drawnLayers; layer++) this.chainBlobs[(part - 1) * drawnLayers + layer] = present[layer] ? total++ : -1
     })
+    // Each blob's weight and weighted mean place, joined from its stretches'
+    const splitBlobs = this.chainBlobs.subarray(chainCount * drawnLayers, (chainCount + this.splits.length) * drawnLayers)
+    const blobOf = (k: number, layer: number) => splitBlobs[k * drawnLayers + layer]
     const weights = new Float64Array(total)
     const centres = new Float64Array(total * 3)
-    this.eachSplitAtom((i, blob) => {
-      if (blob === noGroup) return
-      const atom = shown.rows[i]
-      weights[blob] += this.weights[i]
-      for (let k = 0; k < 3; k++) centres[blob * 3 + k] += this.weights[i] * positions[atom * 3 + k]
-    })
-    for (let blob = base; blob < total; blob++) for (let k = 0; k < 3; k++) centres[blob * 3 + k] /= weights[blob]
+    for (let n = 0; n < listed; n++) {
+      const k = stretches.part[n]
+      for (let layer = 0; layer < drawnLayers; layer++) {
+        const at = stretches.stretch[n] * stride + layer * mergeTallySize
+        const blob = blobOf(k, layer)
+        if (blob < 0 || !(tallies[at + 1] > 0)) continue
+        weights[blob] += tallies[at + 1]
+        for (let c = 0; c < 3; c++) centres[blob * 3 + c] += tallies[at + 1] * tallies[at + 2 + c]
+      }
+    }
+    for (let blob = base; blob < total; blob++) for (let c = 0; c < 3; c++) centres[blob * 3 + c] /= weights[blob]
+    // And its members' scatter about that place, each stretch's own and its mean's about the blob's, with their own
+    // covariances
     const sums = new Float64Array(total * covarianceSize)
-    this.eachSplitAtom((i, blob) => {
-      if (blob === noGroup) return
-      const atom = shown.rows[i]
-      const weight = this.weights[i]
-      writeAtomShape(atomShape, 0, structure, atom, radii, shape)
-      const dx = positions[atom * 3] - centres[blob * 3]
-      const dy = positions[atom * 3 + 1] - centres[blob * 3 + 1]
-      const dz = positions[atom * 3 + 2] - centres[blob * 3 + 2]
-      const at = blob * covarianceSize
-      sums[at] += weight * (dx * dx + atomShape[0])
-      sums[at + 1] += weight * (dx * dy + atomShape[1])
-      sums[at + 2] += weight * (dx * dz + atomShape[2])
-      sums[at + 3] += weight * (dy * dy + atomShape[3])
-      sums[at + 4] += weight * (dy * dz + atomShape[4])
-      sums[at + 5] += weight * (dz * dz + atomShape[5])
-    })
+    for (let n = 0; n < listed; n++) {
+      const k = stretches.part[n]
+      for (let layer = 0; layer < drawnLayers; layer++) {
+        const at = stretches.stretch[n] * stride + layer * mergeTallySize
+        const blob = blobOf(k, layer)
+        const weight = tallies[at + 1]
+        if (blob < 0 || !(weight > 0)) continue
+        const dx = tallies[at + 2] - centres[blob * 3]
+        const dy = tallies[at + 3] - centres[blob * 3 + 1]
+        const dz = tallies[at + 4] - centres[blob * 3 + 2]
+        const into = blob * covarianceSize
+        const scatter = at + 5
+        const shapes = scatter + covarianceSize
+        sums[into] += tallies[scatter] + tallies[shapes] + weight * dx * dx
+        sums[into + 1] += tallies[scatter + 1] + tallies[shapes + 1] + weight * dx * dy
+        sums[into + 2] += tallies[scatter + 2] + tallies[shapes + 2] + weight * dx * dz
+        sums[into + 3] += tallies[scatter + 3] + tallies[shapes + 3] + weight * dy * dy
+        sums[into + 4] += tallies[scatter + 4] + tallies[shapes + 4] + weight * dy * dz
+        sums[into + 5] += tallies[scatter + 5] + tallies[shapes + 5] + weight * dz * dz
+      }
+    }
     const centers = new Float32Array(total * 3)
     centers.set(chains.blobs.centers.subarray(0, base * 3))
     const covariances = new Float32Array(total * covarianceSize)
@@ -1508,18 +1723,38 @@ export class SplatContent {
     this.paintSplits()
   }
 
-  // Paints each split part's blobs from its atoms painted so far, weighted as the chains' own are
+  // Paints each split part's blobs from its atoms painted so far, weighted as the chains' own are, each joined from the
+  // tallies of the stretches of its atoms in one run
   private paintSplits() {
     const chains = this.levels[2]
     if (this.splits.length === 0 || !chains?.blobs) return
     const total = chains.paint.length / paintSize
     const sums = new Float64Array(total * paintSize)
     const weights = new Float64Array(total)
-    this.eachSplitAtom((i, blob) => {
-      if (blob === noGroup || blob >= total || i >= this.paintedTo) return
-      weights[blob] += this.weights[i]
-      for (let k = 0; k < paintSize; k++) sums[blob * paintSize + k] += this.weights[i] * this.atomPaint[i * paintSize + k]
+    const chainCount = this.structure.chains.count
+    const stretches = this.splitStretches()
+    const stride = drawnLayers * paintTallySize
+    const tallies = new Float64Array(stretches.starts.length * stride)
+    stretches.starts.forEach((start, d) => {
+      const chain = stretches.chains[d]
+      for (let i = start; i < Math.min(stretches.ends[d], this.paintedTo); i++) {
+        const layer = this.chainLayerOf(i, chain)
+        if (layer < 0) continue
+        const at = d * stride + layer * paintTallySize
+        tallies[at] += this.weights[i]
+        for (let k = 0; k < paintSize; k++) tallies[at + 1 + k] += this.weights[i] * this.atomPaint[i * paintSize + k]
+      }
     })
+    for (let n = 0; n < stretches.part.length; n++) {
+      const k = stretches.part[n]
+      for (let layer = 0; layer < drawnLayers; layer++) {
+        const at = stretches.stretch[n] * stride + layer * paintTallySize
+        const blob = this.chainBlobs[(chainCount + k) * drawnLayers + layer]
+        if (blob < 0 || blob >= total) continue
+        weights[blob] += tallies[at]
+        for (let c = 0; c < paintSize; c++) sums[blob * paintSize + c] += tallies[at + 1 + c]
+      }
+    }
     for (let blob = 0; blob < total; blob++) {
       if (weights[blob] > 0) for (let k = 0; k < paintSize; k++) chains.paint[blob * paintSize + k] = sums[blob * paintSize + k] / weights[blob]
     }

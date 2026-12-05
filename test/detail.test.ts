@@ -6,6 +6,7 @@ import {
   bandStart,
   detailBands,
   detailOf,
+  floorShare,
   levelPixels,
   levels,
   PieceCosts,
@@ -92,8 +93,7 @@ function randomCosts(count: number, seed: number) {
     costs.visible[k] = 1
     costs.pixels[k] = 0.2 + next() * 3
     const [atomSize, residueSize] = sizes[k % sizes.length]
-    costs.atomSizes[k] = atomSize
-    costs.residueSizes[k] = residueSize
+    costs.size(k, atomSize, residueSize)
     costs.finest[k] = 2
     const residues = 20 + Math.floor(next() * 300)
     const atoms = residues * (4 + Math.floor(next() * 6))
@@ -164,28 +164,143 @@ void test("a piece's price never falls as its detail rises, rises within each ba
   assert.ok(startScale > 0)
 })
 
-void test('the threshold is the least that meets the budget, and the level threshold with no budget', () => {
+// What the pieces listed cost at their chain's blobs
+function blobsOf(costs: PieceCosts) {
+  let blobs = 0
+  for (let k = 0; k < costs.count; k++) blobs += costs.price(k, 0)
+  return blobs
+}
+
+// The least threshold, no less than the level threshold, under which the pieces listed and those left unlisted cost
+// no more than a limit, found by halving the scale far past where the solve stops, as the rule with no floor finds it
+function leastMeeting(costs: PieceCosts, limit: number, unlisted = 0) {
+  if (costs.total(levelPixels) + unlisted <= limit) return levelPixels
+  let low = 0
+  let high = 1 / levelPixels
+  for (let step = 0; step < 200; step++) {
+    const middle = (low + high) / 2
+    if (costs.total(1 / middle) + unlisted <= limit) low = middle
+    else high = middle
+  }
+  return 1 / low
+}
+
+void test('the threshold is the least that meets the budget, or the blobs and the floor where that is more, and the level threshold with no budget', () => {
   for (const seed of [1, 2, 3, 4]) {
     const costs = randomCosts(60, seed)
     const whole = costs.total(levelPixels)
+    const blobs = blobsOf(costs)
     assert.equal(costs.thresholdFor(Infinity), levelPixels)
     assert.equal(costs.thresholdFor(whole), levelPixels)
-    for (const share of [0.9, 0.5, 0.2, 0.05]) {
-      const budget = whole * share
+    for (const budget of [whole * 0.9, whole * 0.5, whole * 0.2, whole * 0.05, blobs, blobs * 0.5, blobs * 0.01]) {
+      const limit = Math.max(budget, blobs + floorShare * budget)
       const threshold = costs.thresholdFor(budget)
-      if (threshold === Infinity) {
-        assert.ok(costs.total(1e12) > budget)
+      if (whole <= limit) {
+        assert.equal(threshold, levelPixels)
         continue
       }
-      assert.ok(threshold > levelPixels)
-      assert.ok(costs.total(threshold) <= budget, `seed ${seed} at ${share}`)
-      // A threshold a hair lower costs more than the budget
-      assert.ok(costs.total(threshold * (1 - 1e-6)) > budget, `seed ${seed} at ${share}: ${threshold}`)
+      assert.ok(threshold > levelPixels && threshold < Infinity, `seed ${seed} at ${budget}`)
+      assert.ok(costs.total(threshold) <= limit * (1 + 1e-12), `seed ${seed} at ${budget}`)
+      // A threshold a hair lower costs more than the limit
+      assert.ok(costs.total(threshold * (1 - 1e-6)) > limit, `seed ${seed} at ${budget}: ${threshold}`)
     }
-    // A budget below what every piece costs at its chain's blobs is met by none
-    let least = 0
-    for (let k = 0; k < costs.count; k++) least += costs.price(k, 0)
-    assert.equal(costs.thresholdFor(least * 0.99), Infinity)
+  }
+})
+
+void test('the threshold is the least that meets the limit, the same from whichever range the halving closed in from', () => {
+  for (const seed of [5, 6, 7, 8]) {
+    const costs = randomCosts(200, seed)
+    const whole = costs.total(levelPixels)
+    const blobs = blobsOf(costs)
+    for (const share of [0.9, 0.6, 0.3, 0.1]) {
+      const budget = whole * share
+      const limit = Math.max(budget, blobs + floorShare * budget)
+      if (whole <= limit) continue
+      const threshold = costs.thresholdFor(budget)
+      // The least threshold that meets the limit, to far under a pixel's change: a hair lower costs more
+      assert.ok(costs.total(threshold) <= limit * (1 + 1e-12), `seed ${seed} at ${share}`)
+      assert.ok(costs.total(threshold * (1 - 1e-9)) > limit, `seed ${seed} at ${share}: ${threshold}`)
+      // Started from other lowest thresholds, the halving takes other paths to the root and finds the same one
+      for (const lowest of [threshold * 0.5, threshold * 0.9, threshold * 0.99]) {
+        const from = costs.thresholdFor(budget, 0, Math.max(levelPixels, lowest))
+        assert.ok(Math.abs(from / threshold - 1) <= 1e-9, `seed ${seed} at ${share} from ${lowest}: ${from / threshold}`)
+      }
+    }
+  }
+})
+
+void test('the threshold is the one with no floor wherever the blobs price under three quarters of the budget, with pieces left unlisted too', () => {
+  for (const seed of [1, 2, 3, 4, 5, 6]) {
+    const costs = randomCosts(60, seed)
+    const blobs = blobsOf(costs)
+    for (const unlisted of [0, blobs * 0.3, blobs * 2]) {
+      for (const over of [1.001, 1.1, 1.5, 3, 10]) {
+        const budget = ((blobs + unlisted) / (1 - floorShare)) * over
+        const threshold = costs.thresholdFor(budget, unlisted)
+        const unfloored = leastMeeting(costs, budget, unlisted)
+        assert.ok(Math.abs(threshold - unfloored) <= unfloored * 1e-9, `seed ${seed}, unlisted ${unlisted}, ${over}: ${threshold} against ${unfloored}`)
+      }
+    }
+  }
+})
+
+void test("the threshold moves continuously as the blobs' price crosses three quarters of the budget and the whole of it", () => {
+  for (const seed of [1, 2, 3]) {
+    const costs = randomCosts(60, seed)
+    costs.raster = rasterPixels.soft
+    const blobs = blobsOf(costs)
+    const budget = blobs * 4
+    // The pieces left unlisted price the blobs at three quarters of the budget, and at the whole of it, at these
+    for (const crossing of [budget * (1 - floorShare) - blobs, budget - blobs]) {
+      let previous = costs.thresholdFor(budget, crossing - budget * 1e-4)
+      let largest = 0
+      for (let step = -999; step <= 1000; step++) {
+        const threshold = costs.thresholdFor(budget, crossing + budget * 1e-7 * step)
+        assert.ok(threshold < Infinity)
+        largest = Math.max(largest, Math.abs(threshold - previous) / previous)
+        previous = threshold
+      }
+      assert.ok(largest < 1e-4, `seed ${seed} across ${crossing}: a step of ${largest}`)
+    }
+  }
+})
+
+void test('what the finer levels add is never more than the budget left beside the blobs, or the floor where that is more', () => {
+  for (const seed of [1, 2, 3, 4]) {
+    const costs = randomCosts(60, seed)
+    const blobs = blobsOf(costs)
+    for (const unlisted of [0, blobs]) {
+      for (let share = 0.05; share < 4; share *= 1.3) {
+        const budget = (blobs + unlisted) * share
+        const threshold = costs.thresholdFor(budget, unlisted)
+        const added = costs.total(threshold) - blobs
+        assert.ok(added <= Math.max(budget - blobs - unlisted, floorShare * budget) * (1 + 1e-9), `seed ${seed} at ${share}`)
+      }
+    }
+  }
+})
+
+void test('where the floor holds, what the pieces left unlisted cost changes nothing', () => {
+  for (const seed of [1, 2, 3]) {
+    const costs = randomCosts(60, seed)
+    const blobs = blobsOf(costs)
+    const budget = blobs * 2
+    const threshold = costs.thresholdFor(budget, budget)
+    for (const unlisted of [budget * (1 - floorShare) - blobs + 1, budget * 0.9, budget * 3, budget * 1e3]) {
+      assert.equal(costs.thresholdFor(budget, unlisted), threshold)
+    }
+  }
+})
+
+void test('a threshold solved from a lowest one is the same where it lies above it, and the lowest where it would lie below', () => {
+  for (const seed of [1, 2, 3]) {
+    const costs = randomCosts(60, seed)
+    const budget = costs.total(levelPixels) * 0.3
+    const threshold = costs.thresholdFor(budget)
+    for (const lowest of [levelPixels * 1.01, threshold * 0.5, threshold * 0.99]) {
+      assert.ok(Math.abs(costs.thresholdFor(budget, 0, lowest) - threshold) <= threshold * 1e-9)
+    }
+    assert.equal(costs.thresholdFor(budget, 0, threshold * 1.5), threshold * 1.5)
   }
 })
 

@@ -11,6 +11,7 @@ import {
   hiddenTexel,
   pickByPieces,
   pieceCount,
+  pieceGroups,
   pieceSpheres,
   PieceTable,
   PieceWalk,
@@ -19,6 +20,7 @@ import {
   sidePlanes,
   sphereInView,
   sphereSize,
+  sphereWithin,
   texelsPerLayer,
   viewMargin,
   type PieceSpans,
@@ -326,6 +328,124 @@ void test('the view test never culls a sphere with a point in view, and culls on
   assert.equal(sphereInView(planes, 0, 0, 10, 1), false)
   // A sphere around the camera is kept
   assert.equal(sphereInView(planes, 0, 0, 1, 2), true)
+})
+
+void test('the within test passes only a sphere every point of which is in view', () => {
+  const next = random(12)
+  const camera = new PerspectiveCamera()
+  const clip = new Matrix4()
+  const planes = new Float64Array(planesSize)
+  const point = new Vector4()
+  let within = 0
+  for (let view = 0; view < 40; view++) {
+    camera.fov = 20 + next() * 70
+    camera.aspect = 0.5 + next() * 2
+    camera.updateProjectionMatrix()
+    camera.position.set((next() - 0.5) * 200, (next() - 0.5) * 200, (next() - 0.5) * 200)
+    camera.lookAt((next() - 0.5) * 50, (next() - 0.5) * 50, (next() - 0.5) * 50)
+    camera.updateMatrixWorld()
+    clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    sidePlanes(clip.elements, 0, planes)
+    for (let s = 0; s < 200; s++) {
+      const centre = new Vector3((next() - 0.5) * 300, (next() - 0.5) * 300, (next() - 0.5) * 300)
+      const radius = next() * 20
+      if (!sphereWithin(planes, centre.x, centre.y, centre.z, radius)) continue
+      within++
+      assert.ok(sphereInView(planes, centre.x, centre.y, centre.z, radius))
+      for (let k = 0; k < 60; k++) {
+        const direction = new Vector3(next() - 0.5, next() - 0.5, next() - 0.5).normalize().multiplyScalar(radius)
+        point.set(centre.x + direction.x, centre.y + direction.y, centre.z + direction.z, 1).applyMatrix4(clip)
+        assert.ok(point.w > 0 && Math.abs(point.x) <= point.w * (1 + 1e-9) && Math.abs(point.y) <= point.w * (1 + 1e-9))
+      }
+    }
+  }
+  assert.ok(within > 100, `${within} within`)
+
+  // Looking down −z with a right angle across, each side at 45°: a sphere 10 Å ahead lies within up to about 7 Å
+  camera.fov = 90
+  camera.aspect = 1
+  camera.position.set(0, 0, 0)
+  camera.lookAt(0, 0, -1)
+  camera.updateProjectionMatrix()
+  camera.updateMatrixWorld()
+  clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+  sidePlanes(clip.elements, 0, planes)
+  assert.equal(sphereWithin(planes, 0, 0, -10, 7), true)
+  assert.equal(sphereWithin(planes, 0, 0, -10, 7.1), false)
+  assert.equal(sphereWithin(planes, 0, 0, 10, 1), false)
+})
+
+void test('the groups hold each piece with a sphere once, about a group to each 64, and a group in or out of view has its members so', () => {
+  const next = random(13)
+  const total = 4001
+  const spheres = new Float64Array(total * sphereSize).fill(-1)
+  // Pieces in clumps, as a cell's molecules lie, a few of them large, and one in nine drawing nothing
+  for (let piece = 1; piece < total; piece++) {
+    if (piece % 9 === 0) continue
+    const clump = Math.floor(next() * 12)
+    const at = piece * sphereSize
+    spheres[at] = (clump % 3) * 400 + next() * 150
+    spheres[at + 1] = Math.floor(clump / 3) * 300 + next() * 150
+    spheres[at + 2] = next() * 100
+    spheres[at + 3] = next() < 0.02 ? 100 + next() * 200 : next() * 20
+  }
+  const groups = pieceGroups(spheres, total)
+  const count = groups.starts.length - 1
+  const withSpheres = Array.from({ length: total }, (_, piece) => piece).filter((piece) => piece > 0 && spheres[piece * sphereSize + 3] >= 0)
+  assert.ok(count >= 1 && count <= Math.ceil(withSpheres.length / 64), `${count} groups`)
+  assert.equal(groups.members.length, withSpheres.length)
+  assert.deepEqual([...groups.members].sort((a, b) => a - b), withSpheres)
+  for (let piece = 0; piece < total; piece++) {
+    if (piece === 0 || spheres[piece * sphereSize + 3] < 0) assert.equal(groups.of[piece], count)
+  }
+  for (let group = 0; group < count; group++) {
+    const g = group * sphereSize
+    for (let m = groups.starts[group]; m < groups.starts[group + 1]; m++) {
+      const piece = groups.members[m]
+      if (m > groups.starts[group]) assert.ok(piece > groups.members[m - 1])
+      assert.equal(groups.of[piece], group)
+      const at = piece * sphereSize
+      const apart = Math.hypot(spheres[at] - groups.spheres[g], spheres[at + 1] - groups.spheres[g + 1], spheres[at + 2] - groups.spheres[g + 2])
+      assert.ok(apart + spheres[at + 3] <= groups.spheres[g + 3])
+    }
+  }
+
+  // Views from around the clumps: a group wholly within a view has every member within, and one wholly outside the
+  // margin has every member outside, and some of each are seen
+  const camera = new PerspectiveCamera(40, 1.5, 0.1, 10000)
+  const clip = new Matrix4()
+  const planes = new Float64Array(planesSize)
+  const widened = new Float64Array(planesSize)
+  let inside = 0
+  let outside = 0
+  for (let view = 0; view < 30; view++) {
+    camera.position.set(next() * 1200 - 100, next() * 1200 - 100, 300 + next() * 1500)
+    camera.lookAt(next() * 1000, next() * 1000, 0)
+    camera.updateMatrixWorld()
+    clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    sidePlanes(clip.elements, 0, planes)
+    sidePlanes(clip.elements, viewMargin, widened)
+    for (let group = 0; group < count; group++) {
+      const g = group * sphereSize
+      const [x, y, z, radius] = groups.spheres.subarray(g, g + sphereSize)
+      const isWithin = sphereWithin(planes, x, y, z, radius)
+      const isOut = !sphereInView(widened, x, y, z, radius)
+      if (isWithin) inside++
+      if (isOut) outside++
+      for (let m = groups.starts[group]; m < groups.starts[group + 1]; m++) {
+        const at = groups.members[m] * sphereSize
+        const [px, py, pz, pr] = spheres.subarray(at, at + sphereSize)
+        if (isWithin) assert.ok(sphereWithin(planes, px, py, pz, pr) && sphereInView(widened, px, py, pz, pr))
+        if (isOut) assert.ok(!sphereInView(widened, px, py, pz, pr))
+      }
+    }
+  }
+  assert.ok(inside > 20 && outside > 20, `${inside} within, ${outside} out`)
+
+  // Pieces that draw nothing make no group
+  const none = pieceGroups(new Float64Array(10 * sphereSize).fill(-1), 10)
+  assert.equal(none.starts.length - 1, 0)
+  assert.equal(none.of[5], 0)
 })
 
 void test('the pick by pieces finds the ellipsoid a walk of every one finds, a cut among the scenes', () => {

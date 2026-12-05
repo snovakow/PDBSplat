@@ -91,6 +91,7 @@ const defaults: Omit<TablePaint, 'shown' | 'structure' | 'placements'> = {
   modelCount: 2,
   conformations: 'first',
   layered: false,
+  sitesFound: 0,
 }
 
 // The atoms shown under a paint's model and Alternates, as the store selects them
@@ -264,7 +265,7 @@ void test("under backbone focus a protein's residue blobs are its backbone, whol
   const structure = proteinOf()
   const shown = selectAtoms(structure, () => true)
   const placements = plainPlacements(structure)
-  const fadeOf = (focus: Focus, fade: number) => ({ shown, structure, focus, picked: null, fade, model: 1, modelCount: 1, conformations: 'first', layered: true, placements }) as const
+  const fadeOf = (focus: Focus, fade: number) => ({ shown, structure, focus, picked: null, fade, model: 1, modelCount: 1, conformations: 'first', layered: true, placements, sitesFound: 0 }) as const
   // Focus all draws every atom whole, in one layer
   assert.equal(shownLayers(fadeOf('all', 0.3)), null)
   // Backbone focus draws the backbone whole and the side chains in part, and hides them at Fade 0

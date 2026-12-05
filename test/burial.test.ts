@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { burial } from '../src/pdb/burial.ts'
+import { burial, burialSteps } from '../src/pdb/burial.ts'
 import { StructureBuilder, type AtomRecord, type Structure } from '../src/pdb/structure.ts'
 
 // How deeply the atoms around an atom bury it, on clusters built here
@@ -113,4 +113,28 @@ void test('the burial is kept beside the entry', () => {
   const structure = structureOf(lattice(3))
   assert.equal(burial(structure), burial(structure))
   assert.notEqual(burial(structureOf(lattice(3))), burial(structure))
+})
+
+void test("where the chains stand apart, as a cell's molecules do, a chain's atoms bury only its own", () => {
+  // Two chains of one model, a lone atom each, written at one place, as a cell writes each kind about its own origin
+  const piled = structureOf([{ x: 0 }, { x: 2, chain: 'B', labelChain: 'B' }])
+  const finish = (apart: boolean) => {
+    const steps = burialSteps(piled, apart)
+    for (;;) {
+      const step = steps.next()
+      if (step.done) return step.value
+    }
+  }
+  const together = finish(false)
+  assertClose(together.low, weight(2))
+  assertClose(together.high, weight(2))
+  const apart = finish(true)
+  assert.equal(apart.low, 0)
+  assert.equal(apart.high, 0)
+  // A chain still buries its own atoms
+  const own = structureOf([{ x: 0 }, { x: 2 }, { x: 0, chain: 'B', labelChain: 'B' }])
+  const steps = burialSteps(own, true)
+  let step = steps.next()
+  while (!step.done) step = steps.next()
+  assertClose(step.value.high, weight(2))
 })
